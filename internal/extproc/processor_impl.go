@@ -527,7 +527,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) onRetry() bo
 // So, we simply do the translation and upstream auth at this stage, and send them back to Envoy
 // with the status CONTINUE_AND_REPLACE. This allows Envoy to not send the request body again
 // to the extproc.
-func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequestHeaders(ctx context.Context, _ *corev3.HeaderMap) (res *extprocv3.ProcessingResponse, err error) {
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequestHeaders(ctx context.Context, upstreamHeaders *corev3.HeaderMap) (res *extprocv3.ProcessingResponse, err error) {
 	defer func() {
 		if err != nil {
 			u.metrics.RecordRequestCompletion(ctx, false, metrics.GenAIErrorTransformError, u.requestHeaders)
@@ -671,6 +671,9 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	if wantBodyReplace {
 		// Apply body mutations from the route and also restore original body on retry.
 		bodyMutation = applyBodyMutation(u.bodyMutator, bodyMutation, u.parent.originalRequestBodyRaw, u.logger)
+		// The replayed body predates the EPP filter; restore the tenant cache_salt a standalone
+		// EPP injected, before backend auth signs the body and content_length is restamped.
+		bodyMutation = preserveStandaloneEPPCacheSalt(bodyMutation, upstreamHeaders, u.requestHeaders, u.logger)
 	}
 
 	// Ensure bodyMutation is not nil for subsequent processing
