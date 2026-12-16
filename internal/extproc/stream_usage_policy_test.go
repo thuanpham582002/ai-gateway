@@ -2,6 +2,7 @@ package extproc
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -71,6 +72,57 @@ func TestNormalizeStreamUsage(t *testing.T) {
 			}
 			if include != tt.want {
 				t.Fatalf("include_usage=%v want=%v body=%s", include, tt.want, got)
+			}
+		})
+	}
+}
+
+// TestNormalizeStreamUsageDuplicateAndExtraStreamOptions covers the upstream v1.2.0
+// stream_options hardening: the forwarded body must carry exactly one stream_options key,
+// matching the last-wins semantics of json.Unmarshal, and keep extra fields such as vLLM's
+// continuous_usage_stats.
+func TestNormalizeStreamUsageDuplicateAndExtraStreamOptions(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "duplicate stream_options collapse to the last one",
+			body: `{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true},"stream_options":{"include_usage":false}}`,
+			want: `{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true}}`,
+		},
+		{
+			name: "extra stream_options fields are preserved",
+			body: `{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false,"continuous_usage_stats":true}}`,
+			want: `{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true}}`,
+		},
+		{
+			name: "duplicate stream_options keep the last fields",
+			body: `{"model":"gpt-4o","stream":true,"stream_options":{"continuous_usage_stats":true},"stream_options":{"include_usage":false,"continuous_usage_stats":false}}`,
+			want: `{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":false}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, changed, err := normalizeStreamUsage(`{"enabled":true}`, []byte(tt.body))
+			if err != nil || !changed {
+				t.Fatalf("changed=%v err=%v body=%s", changed, err, got)
+			}
+			if n := strings.Count(string(got), "stream_options"); n != 1 {
+				t.Fatalf("stream_options occurrences=%d body=%s", n, got)
+			}
+			var gotMap, wantMap map[string]any
+			if err := json.Unmarshal(got, &gotMap); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(tt.want), &wantMap); err != nil {
+				t.Fatal(err)
+			}
+			gotJSON, _ := json.Marshal(gotMap)
+			wantJSON, _ := json.Marshal(wantMap)
+			if string(gotJSON) != string(wantJSON) {
+				t.Fatalf("got=%s want=%s", gotJSON, wantJSON)
 			}
 		})
 	}

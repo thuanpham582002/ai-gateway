@@ -7,6 +7,7 @@ package mainlib
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -18,7 +19,43 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
+
+func Test_newLogHandler(t *testing.T) {
+	t.Run("json emits parseable records", func(t *testing.T) {
+		var buf bytes.Buffer
+		slog.New(newLogHandler(&buf, slog.LevelInfo, internalapi.LogFormatJSON)).
+			Info("starting external processor", slog.String("address", ":1063"))
+
+		var record map[string]any
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &record))
+		require.Equal(t, "starting external processor", record["msg"])
+		require.Equal(t, ":1063", record["address"])
+		require.Equal(t, "INFO", record["level"])
+	})
+
+	t.Run("text is unchanged and is the fallback", func(t *testing.T) {
+		for _, format := range []string{internalapi.LogFormatText, ""} {
+			var buf bytes.Buffer
+			slog.New(newLogHandler(&buf, slog.LevelInfo, format)).
+				Info("starting external processor", slog.String("address", ":1063"))
+
+			require.Contains(t, buf.String(), `msg="starting external processor" address=:1063`)
+			var record map[string]any
+			require.Error(t, json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &record), "text output must not be JSON")
+		}
+	})
+
+	t.Run("level is honored", func(t *testing.T) {
+		var buf bytes.Buffer
+		slog.New(newLogHandler(&buf, slog.LevelWarn, internalapi.LogFormatJSON)).Info("filtered out")
+		require.Empty(t, buf.String())
+	})
+}
 
 func Test_parseAndValidateFlags(t *testing.T) {
 	t.Setenv("KAFKA_EVENT_BODY_MAX_BYTES", "")
@@ -27,95 +64,107 @@ func Test_parseAndValidateFlags(t *testing.T) {
 		for _, tc := range []struct {
 			name                   string
 			args                   []string
-			configPath             string
+			configBundlePath       string
 			addr                   string
 			rootPrefix             string
 			logLevel               slog.Level
+			logFormat              string
 			enableRedaction        bool
 			kafkaEventBodyMaxBytes int
 			kafkaEventSpoolDir     string
 		}{
 			{
-				name:            "minimal extProcFlags",
-				args:            []string{"-configPath", "/path/to/config.yaml"},
-				configPath:      "/path/to/config.yaml",
-				addr:            ":1063",
-				rootPrefix:      "/",
-				logLevel:        slog.LevelInfo,
-				enableRedaction: false,
+				name:             "minimal extProcFlags",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             ":1063",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelInfo,
+				logFormat:        "text",
+				enableRedaction:  false,
 			},
 			{
-				name:            "custom addr",
-				args:            []string{"-configPath", "/path/to/config.yaml", "-extProcAddr", "unix:///tmp/ext_proc.sock"},
-				configPath:      "/path/to/config.yaml",
-				addr:            "unix:///tmp/ext_proc.sock",
-				rootPrefix:      "/",
-				logLevel:        slog.LevelInfo,
-				enableRedaction: false,
+				name:             "log format json",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle", "-logFormat", "json"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             ":1063",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelInfo,
+				logFormat:        "json",
+				enableRedaction:  false,
 			},
 			{
-				name:            "log level debug",
-				args:            []string{"-configPath", "/path/to/config.yaml", "-logLevel", "debug"},
-				configPath:      "/path/to/config.yaml",
-				addr:            ":1063",
-				rootPrefix:      "/",
-				logLevel:        slog.LevelDebug,
-				enableRedaction: false,
+				name:             "custom addr",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle", "-extProcAddr", "unix:///tmp/ext_proc.sock"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             "unix:///tmp/ext_proc.sock",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
 			},
 			{
-				name:            "log level debug with redaction enabled",
-				args:            []string{"-configPath", "/path/to/config.yaml", "-logLevel", "debug", "-enableRedaction"},
-				configPath:      "/path/to/config.yaml",
-				addr:            ":1063",
-				rootPrefix:      "/",
-				logLevel:        slog.LevelDebug,
-				enableRedaction: true,
+				name:             "log level debug",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle", "-logLevel", "debug"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             ":1063",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelDebug,
+				enableRedaction:  false,
 			},
 			{
-				name:            "log level warn",
-				args:            []string{"-configPath", "/path/to/config.yaml", "-logLevel", "warn"},
-				configPath:      "/path/to/config.yaml",
-				addr:            ":1063",
-				rootPrefix:      "/",
-				logLevel:        slog.LevelWarn,
-				enableRedaction: false,
+				name:             "log level debug with redaction enabled",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle", "-logLevel", "debug", "-enableRedaction"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             ":1063",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelDebug,
+				enableRedaction:  true,
 			},
 			{
-				name:            "log level error",
-				args:            []string{"-configPath", "/path/to/config.yaml", "-logLevel", "error"},
-				configPath:      "/path/to/config.yaml",
-				addr:            ":1063",
-				rootPrefix:      "/",
-				logLevel:        slog.LevelError,
-				enableRedaction: false,
+				name:             "log level warn",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle", "-logLevel", "warn"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             ":1063",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelWarn,
+				enableRedaction:  false,
+			},
+			{
+				name:             "log level error",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle", "-logLevel", "error"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             ":1063",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelError,
+				enableRedaction:  false,
 			},
 			{
 				name: "all extProcFlags",
 				args: []string{
-					"-configPath", "/path/to/config.yaml",
+					"-configBundlePath", "/path/to/config-bundle",
 					"-extProcAddr", "unix:///tmp/ext_proc.sock",
 					"-logLevel", "debug",
 					"-rootPrefix", "/foo/bar/",
 				},
-				configPath:      "/path/to/config.yaml",
-				addr:            "unix:///tmp/ext_proc.sock",
-				rootPrefix:      "/foo/bar/",
-				logLevel:        slog.LevelDebug,
-				enableRedaction: false,
+				configBundlePath: "/path/to/config-bundle",
+				addr:             "unix:///tmp/ext_proc.sock",
+				rootPrefix:       "/foo/bar/",
+				logLevel:         slog.LevelDebug,
+				enableRedaction:  false,
 			},
 			{
-				name:            "with endpoint prefixes",
-				args:            []string{"-configPath", "/path/to/config.yaml", "-endpointPrefixes", "openai:/,cohere:/cohere,anthropic:/anthropic"},
-				configPath:      "/path/to/config.yaml",
-				addr:            ":1063",
-				rootPrefix:      "/",
-				logLevel:        slog.LevelInfo,
-				enableRedaction: false,
+				name:             "with endpoint prefixes",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle", "-endpointPrefixes", "openai:/,cohere:/cohere,anthropic:/anthropic"},
+				configBundlePath: "/path/to/config-bundle",
+				addr:             ":1063",
+				rootPrefix:       "/",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
 			},
 			{
 				name:                   "with bounded Kafka body capture",
-				args:                   []string{"-configPath", "/path/to/config.yaml", "-kafkaEventBodyMaxBytes", "262144", "-kafkaEventSpoolDir", "/var/lib/aigw/events"},
-				configPath:             "/path/to/config.yaml",
+				args:                   []string{"-configBundlePath", "/path/to/config-bundle", "-kafkaEventBodyMaxBytes", "262144", "-kafkaEventSpoolDir", "/var/lib/aigw/events"},
+				configBundlePath:       "/path/to/config-bundle",
 				addr:                   ":1063",
 				rootPrefix:             "/",
 				logLevel:               slog.LevelInfo,
@@ -126,59 +175,74 @@ func Test_parseAndValidateFlags(t *testing.T) {
 			{
 				name: "with metrics header mapping",
 				args: []string{
-					"-configPath", "/path/to/config.yaml",
+					"-configBundlePath", "/path/to/config-bundle",
 					"-metricsRequestHeaderAttributes", "x-tenant-id:tenant.id,x-tenant-id:tenant.id",
 				},
-				configPath:      "/path/to/config.yaml",
-				rootPrefix:      "/",
-				addr:            ":1063",
-				logLevel:        slog.LevelInfo,
-				enableRedaction: false,
+				configBundlePath: "/path/to/config-bundle",
+				rootPrefix:       "/",
+				addr:             ":1063",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
 			},
 			{
 				name: "with base header mapping",
 				args: []string{
-					"-configPath", "/path/to/config.yaml",
+					"-configBundlePath", "/path/to/config-bundle",
 					"-metricsRequestHeaderAttributes", "x-team-id:team.id,x-user-id:user.id",
 				},
-				configPath:      "/path/to/config.yaml",
-				rootPrefix:      "/",
-				addr:            ":1063",
-				logLevel:        slog.LevelInfo,
-				enableRedaction: false,
+				configBundlePath: "/path/to/config-bundle",
+				rootPrefix:       "/",
+				addr:             ":1063",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
 			},
 			{
 				name: "with tracing header attributes",
 				args: []string{
-					"-configPath", "/path/to/config.yaml",
+					"-configBundlePath", "/path/to/config-bundle",
 					"-spanRequestHeaderAttributes", "x-session-id:session.id,x-user-id:user.id",
 				},
-				configPath:      "/path/to/config.yaml",
-				rootPrefix:      "/",
-				addr:            ":1063",
-				logLevel:        slog.LevelInfo,
-				enableRedaction: false,
+				configBundlePath: "/path/to/config-bundle",
+				rootPrefix:       "/",
+				addr:             ":1063",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
 			},
 			{
 				name: "with both metrics and tracing headers",
 				args: []string{
-					"-configPath", "/path/to/config.yaml",
+					"-configBundlePath", "/path/to/config-bundle",
 					"-metricsRequestHeaderAttributes", "x-user-id:user.id",
 					"-spanRequestHeaderAttributes", "x-session-id:session.id",
 				},
-				configPath:      "/path/to/config.yaml",
-				rootPrefix:      "/",
-				addr:            ":1063",
-				logLevel:        slog.LevelInfo,
-				enableRedaction: false,
+				configBundlePath: "/path/to/config-bundle",
+				rootPrefix:       "/",
+				addr:             ":1063",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
+			},
+			{
+				name:             "bundle path only",
+				args:             []string{"-configBundlePath", "/path/to/config-bundle"},
+				configBundlePath: "/path/to/config-bundle",
+				rootPrefix:       "/",
+				addr:             ":1063",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				flags, err := parseAndValidateFlags(tc.args)
 				require.NoError(t, err)
-				require.Equal(t, tc.configPath, flags.configPath)
+				require.Equal(t, tc.configBundlePath, flags.configBundlePath)
 				require.Equal(t, tc.addr, flags.extProcAddr)
 				require.Equal(t, tc.logLevel, flags.logLevel)
+				// Cases that do not care about the format expect the default.
+				wantLogFormat := tc.logFormat
+				if wantLogFormat == "" {
+					wantLogFormat = "text"
+				}
+				require.Equal(t, wantLogFormat, flags.logFormat)
 				require.Equal(t, tc.enableRedaction, flags.enableRedaction)
 				require.Equal(t, tc.rootPrefix, flags.rootPrefix)
 				require.Equal(t, tc.kafkaEventBodyMaxBytes, flags.kafkaEventBodyMaxBytes)
@@ -196,51 +260,56 @@ func Test_parseAndValidateFlags(t *testing.T) {
 			{
 				name:          "invalid log level",
 				args:          []string{"-logLevel", "invalid"},
-				expectedError: "configPath must be provided\nfailed to unmarshal log level: slog: level string \"invalid\": unknown name",
+				expectedError: "configBundlePath must be provided\nfailed to unmarshal log level: slog: level string \"invalid\": unknown name",
+			},
+			{
+				name:          "invalid log format",
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-logFormat", "yaml"},
+				expectedError: `invalid log format: "yaml", must be "text" or "json"`,
 			},
 			{
 				name:          "invalid endpoint prefixes - unknown key",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-endpointPrefixes", "foo:/x"},
-				expectedError: "failed to parse endpoint prefixes: unknown endpointPrefixes key \"foo\" at position 1 (allowed: openai, cohere, anthropic)",
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-endpointPrefixes", "foo:/x"},
+				expectedError: "failed to parse endpoint prefixes: unknown endpointPrefixes key \"foo\" at position 1 (allowed: openai, cohere, anthropic, typesafe)",
 			},
 			{
 				name:          "invalid endpoint prefixes - missing colon",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-endpointPrefixes", "openai"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-endpointPrefixes", "openai"},
 				expectedError: "failed to parse endpoint prefixes: invalid endpointPrefixes pair at position 1: \"openai\" (expected format: key:value)",
 			},
 			{
 				name:          "invalid tracing header attributes - missing colon",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-spanRequestHeaderAttributes", "x-session-id"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-spanRequestHeaderAttributes", "x-session-id"},
 				expectedError: "failed to parse tracing header mapping: invalid header-attribute pair at position 1: \"x-session-id\" (expected format: header:attribute)",
 			},
 			{
 				name:          "invalid tracing header attributes - empty header",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-spanRequestHeaderAttributes", ":session.id"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-spanRequestHeaderAttributes", ":session.id"},
 				expectedError: "failed to parse tracing header mapping: empty header or attribute at position 1: \":session.id\"",
 			},
 			{
 				name:          "negative Kafka body capture",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-kafkaEventBodyMaxBytes", "-1"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-kafkaEventBodyMaxBytes", "-1"},
 				expectedError: "kafkaEventBodyMaxBytes must be non-negative",
 			},
 			{
 				name:          "spool with Kafka REST",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-kafkaRESTURL", "http://kafka-rest", "-kafkaEventSpoolDir", "/events"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-kafkaRESTURL", "http://kafka-rest", "-kafkaEventSpoolDir", "/events"},
 				expectedError: "kafkaEventSpoolDir is supported only by the native Kafka producer",
 			},
 			{
 				name:          "native Kafka without durable outbox",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-kafkaBrokers", "kafka:9092"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-kafkaBrokers", "kafka:9092"},
 				expectedError: "kafkaEventSpoolDir is required by the native Kafka producer",
 			},
 			{
 				name:          "non-positive outbox byte limit",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-kafkaEventOutboxMaxBytes", "0"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-kafkaEventOutboxMaxBytes", "0"},
 				expectedError: "kafkaEventOutboxMaxBytes must be positive",
 			},
 			{
 				name:          "non-positive outbox record limit",
-				args:          []string{"-configPath", "/path/to/config.yaml", "-kafkaEventOutboxMaxRecords", "0"},
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-kafkaEventOutboxMaxRecords", "0"},
 				expectedError: "kafkaEventOutboxMaxRecords must be positive",
 			},
 		}
@@ -252,13 +321,18 @@ func Test_parseAndValidateFlags(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("legacy config path is rejected", func(t *testing.T) {
+		_, err := parseAndValidateFlags([]string{"-configPath", "/path/to/config.yaml"})
+		require.EqualError(t, err, "failed to parse extProcFlags: flag provided but not defined: -configPath")
+	})
 }
 
 func TestParseAndValidateFlagsRejectsInvalidOutboxEnv(t *testing.T) {
 	t.Setenv("KAFKA_EVENT_OUTBOX_MAX_BYTES", "invalid")
 	t.Setenv("KAFKA_EVENT_OUTBOX_MAX_RECORDS", "invalid")
 
-	_, err := parseAndValidateFlags([]string{"-configPath", "/path/to/config.yaml"})
+	_, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
 	require.ErrorContains(t, err, "KAFKA_EVENT_OUTBOX_MAX_BYTES must be an integer")
 	require.ErrorContains(t, err, "KAFKA_EVENT_OUTBOX_MAX_RECORDS must be an integer")
 }
@@ -268,7 +342,7 @@ func TestParseAndValidateFlagsKafkaBodyCaptureFromEnv(t *testing.T) {
 	t.Setenv("KAFKA_EVENT_SPOOL_DIR", "/var/lib/aigw/events")
 	t.Setenv("KAFKA_EVENT_OUTBOX_MAX_BYTES", "1048576")
 	t.Setenv("KAFKA_EVENT_OUTBOX_MAX_RECORDS", "2048")
-	flags, err := parseAndValidateFlags([]string{"-configPath", "/path/to/config.yaml"})
+	flags, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
 	require.NoError(t, err)
 	require.Equal(t, 4096, flags.kafkaEventBodyMaxBytes)
 	require.Equal(t, "/var/lib/aigw/events", flags.kafkaEventSpoolDir)
@@ -281,7 +355,7 @@ func TestParseAndValidateFlagsKafkaCustomCAFromEnv(t *testing.T) {
 	t.Setenv("KAFKA_TLS_CA_BUNDLE", "/etc/kafka/ca.crt")
 	t.Setenv("KAFKA_TLS_CA_PEM", "certificate")
 
-	flags, err := parseAndValidateFlags([]string{"-configPath", "/path/to/config.yaml"})
+	flags, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
 	require.NoError(t, err)
 	require.True(t, flags.kafkaTLSEnabled)
 	require.Equal(t, "/etc/kafka/ca.crt", flags.kafkaTLSCABundle)
@@ -292,7 +366,7 @@ func TestParseAndValidateFlagsRejectsKafkaCAWithoutTLS(t *testing.T) {
 	t.Setenv("KAFKA_TLS_ENABLED", "false")
 	t.Setenv("KAFKA_TLS_CA_PEM", "certificate")
 
-	_, err := parseAndValidateFlags([]string{"-configPath", "/path/to/config.yaml"})
+	_, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
 	require.EqualError(t, err, "Kafka CA configuration requires Kafka TLS")
 }
 
@@ -311,7 +385,7 @@ func TestParseAndValidateFlagsS3BodyStoreFromEnv(t *testing.T) {
 	t.Setenv("KAFKA_EVENT_S3_SERVER_SIDE_ENCRYPTION", "aws:kms")
 	t.Setenv("KAFKA_EVENT_S3_KMS_KEY_ID", "key-1")
 
-	flags, err := parseAndValidateFlags([]string{"-configPath", "/path/to/config.yaml"})
+	flags, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
 	require.NoError(t, err)
 	require.Equal(t, "audit-bucket", flags.kafkaEventS3Bucket)
 	require.Equal(t, "https://seaweedfs.example.test", flags.kafkaEventS3Endpoint)
@@ -333,7 +407,7 @@ func TestParseAndValidateFlagsRejectsInvalidS3BodyStoreEnv(t *testing.T) {
 	t.Setenv("KAFKA_EVENT_S3_MAX_BODY_BYTES", "0")
 	t.Setenv("KAFKA_EVENT_S3_UPLOAD_TIMEOUT", "invalid")
 
-	_, err := parseAndValidateFlags([]string{"-configPath", "/path/to/config.yaml"})
+	_, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
 	require.ErrorContains(t, err, "KAFKA_EVENT_S3_USE_PATH_STYLE must be a boolean")
 	require.ErrorContains(t, err, "kafkaEventS3MaxBodyBytes must be positive")
 	require.ErrorContains(t, err, "KAFKA_EVENT_S3_UPLOAD_TIMEOUT must be a duration")
@@ -370,17 +444,27 @@ func TestListenAddress(t *testing.T) {
 
 // TestExtProcStartupMessage ensures other programs can rely on the startup message to STDERR.
 func TestExtProcStartupMessage(t *testing.T) {
-	// Create a temporary config file.
+	// Create a temporary config bundle.
 	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(`
+	configRaw := []byte(`
 version: dev
 backends:
 - name: openai
   schema:
     name: OpenAI
     version: v1
-`), 0o600))
+`)
+	configBundlePath := filepath.Join(tmpDir, "config-bundle")
+	part := filterapi.ConfigBundlePart{Name: "config", Path: filterapi.ConfigBundlePartPath(0), SizeBytes: len(configRaw)}
+	partPath := filepath.Join(configBundlePath, filepath.FromSlash(part.Path))
+	require.NoError(t, os.MkdirAll(filepath.Dir(partPath), 0o700))
+	require.NoError(t, os.WriteFile(partPath, configRaw, 0o600))
+	indexRaw, err := filterapi.MarshalConfigBundleIndex(&filterapi.ConfigBundleIndex{
+		Checksum: filterapi.ConfigBundleChecksum(configRaw),
+		Parts:    []filterapi.ConfigBundlePart{part},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(configBundlePath, filterapi.ConfigBundleIndexFileName), indexRaw, 0o600))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -409,7 +493,7 @@ backends:
 	errCh := make(chan error, 1)
 	go func() {
 		args := []string{
-			"-configPath", configPath,
+			"-configBundlePath", configBundlePath,
 			"-extProcAddr", ":0",
 			"-adminPort", "0",
 			"-mcpAddr", "unix://" + socketPath,

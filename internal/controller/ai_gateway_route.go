@@ -7,6 +7,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -29,7 +30,9 @@ import (
 )
 
 const (
-	managedByLabel                      = "app.kubernetes.io/managed-by"
+	managedByLabel = "app.kubernetes.io/managed-by"
+	// managedByValue is the value stamped on the managedByLabel of resources created by this operator.
+	managedByValue                      = "envoy-ai-gateway"
 	hostRewriteHTTPFilterName           = "ai-eg-host-rewrite"
 	routeNotFoundResponseHTTPFilterName = "ai-eg-route-not-found-response"
 	aigatewayUUIDAnnotationKey          = "aigateway.envoyproxy.io/uuid"
@@ -102,10 +105,6 @@ func (c *AIGatewayRouteController) Reconcile(ctx context.Context, req reconcile.
 	}
 	c.updateAIGatewayRouteStatus(ctx, &aiGatewayRoute, aigv1b1.ConditionTypeAccepted, "AI Gateway Route reconciled successfully")
 	return reconcile.Result{}, nil
-}
-
-func FilterConfigSecretPerGatewayName(gwName, gwNamespace string) string {
-	return fmt.Sprintf("%s-%s", gwName, gwNamespace)
 }
 
 func getHostRewriteFilterName(baseName string) string {
@@ -218,10 +217,12 @@ func (c *AIGatewayRouteController) syncAIGatewayRoute(ctx context.Context, aiGat
 		return fmt.Errorf("failed to get HTTPRoute: %w", err)
 	}
 
-	// Update the HTTPRoute with the new AIGatewayRoute.
-	if err = c.newHTTPRoute(ctx, &httpRoute, aiGatewayRoute); err != nil {
-		return fmt.Errorf("failed to construct a new HTTPRoute: %w", err)
-	}
+	// Update the HTTPRoute with the new AIGatewayRoute. A backendRef that fails validation (e.g. a
+	// missing or revoked ReferenceGrant) is dropped from the generated rule rather than aborting the
+	// whole sync, so the HTTPRoute and the Gateways below still get updated to reflect the now-reduced
+	// set of authorized backends instead of staying frozen at their last-good state. The error, if any,
+	// is still returned at the end so the caller marks the AIGatewayRoute NotAccepted as before.
+	newHTTPRouteErr := c.newHTTPRoute(ctx, &httpRoute, aiGatewayRoute)
 
 	if existingRoute {
 		c.logger.Info("updating HTTPRoute", "namespace", httpRoute.Namespace, "name", httpRoute.Name)
@@ -235,14 +236,22 @@ func (c *AIGatewayRouteController) syncAIGatewayRoute(ctx context.Context, aiGat
 		}
 	}
 
-	err = c.syncGateways(ctx, aiGatewayRoute)
-	if err != nil {
+	if err = c.syncGateways(ctx, aiGatewayRoute); err != nil {
 		return fmt.Errorf("failed to sync gw pods: %w", err)
+	}
+
+	if newHTTPRouteErr != nil {
+		return fmt.Errorf("failed to construct a new HTTPRoute: %w", newHTTPRouteErr)
 	}
 	return nil
 }
 
 // newHTTPRoute updates the HTTPRoute with the new AIGatewayRoute.
+//
+// A backendRef that fails validation (e.g. a missing or revoked ReferenceGrant for a cross-namespace
+// reference) is skipped rather than aborting the whole HTTPRoute construction: dst is still populated
+// with every other authorized backendRef, and the validation errors are joined and returned so the
+// caller can still surface them (e.g. to mark the AIGatewayRoute NotAccepted) without leaving dst stale.
 func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv1.HTTPRoute, aiGatewayRoute *aigv1b1.AIGatewayRoute) error {
 	rewriteFilters := []gwapiv1.HTTPRouteFilter{{
 		Type: gwapiv1.HTTPRouteFilterExtensionRef,
@@ -253,6 +262,7 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 		},
 	}}
 	rules := make([]gwapiv1.HTTPRouteRule, 0, len(aiGatewayRoute.Spec.Rules)+1) // +1 for the default rule.
+	var errs []error
 	for i := range aiGatewayRoute.Spec.Rules {
 		rule := &aiGatewayRoute.Spec.Rules[i]
 		var backendRefs []gwapiv1.HTTPBackendRef
@@ -262,14 +272,29 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 			dstName := fmt.Sprintf("%s.%s", br.Name, backendNamespace)
 
 			if br.IsInferencePool() {
-				// Handle InferencePool backend reference.
+				// Handle InferencePool backend reference, honoring the (optionally cross-namespace)
+				// namespace specified on the backendRef.
+				if br.IsCrossNamespace(aiGatewayRoute.Namespace) {
+					if err := c.referenceGrantValidator.validateInferencePoolReference(
+						ctx,
+						aiGatewayRoute.Namespace,
+						backendNamespace,
+						br.Name,
+					); err != nil {
+						c.logger.Error(err, "skipping InferencePool backendRef that failed ReferenceGrant validation",
+							"namespace", aiGatewayRoute.Namespace, "name", aiGatewayRoute.Name, "backend", dstName)
+						errs = append(errs, err)
+						continue
+					}
+				}
+				ns := gwapiv1.Namespace(backendNamespace)
 				backendRefs = append(backendRefs,
 					gwapiv1.HTTPBackendRef{BackendRef: gwapiv1.BackendRef{
 						BackendObjectReference: gwapiv1.BackendObjectReference{
 							Group:     (*gwapiv1.Group)(br.Group),
 							Kind:      (*gwapiv1.Kind)(br.Kind),
 							Name:      gwapiv1.ObjectName(br.Name),
-							Namespace: (*gwapiv1.Namespace)(&aiGatewayRoute.Namespace),
+							Namespace: &ns,
 						},
 						Weight: br.Weight,
 					}},
@@ -278,7 +303,10 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 				// Handle AIServiceBackend reference with cross-namespace validation.
 				backend, err := c.validateAndGetBackend(ctx, aiGatewayRoute, br)
 				if err != nil {
-					return fmt.Errorf("failed to get AIServiceBackend %s: %w", dstName, err)
+					c.logger.Error(err, "skipping AIServiceBackend backendRef that failed validation",
+						"namespace", aiGatewayRoute.Namespace, "name", aiGatewayRoute.Name, "backend", dstName)
+					errs = append(errs, fmt.Errorf("failed to get AIServiceBackend %s: %w", dstName, err))
+					continue
 				}
 
 				// Copy the BackendObjectReference from the AIServiceBackend.
@@ -350,6 +378,7 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 		// This ordering ensures ExtProc sees the rewritten path.
 		ruleFilters = append(ruleFilters, rewriteFilters...)
 		rules = append(rules, gwapiv1.HTTPRouteRule{
+			Name:        rule.Name,
 			BackendRefs: backendRefs,
 			Matches:     matches,
 			Filters:     ruleFilters,
@@ -397,7 +426,7 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 	dst.Spec.ParentRefs = aiGatewayRoute.Spec.ParentRefs
 
 	dst.Spec.Hostnames = aiGatewayRoute.Spec.Hostnames
-	return nil
+	return errors.Join(errs...)
 }
 
 // syncGateways synchronizes the gateways referenced by the AIGatewayRoute by sending events to the gateway controller.

@@ -17,9 +17,24 @@ func policyTransportFor[EndpointSpecT any](schema filterapi.APISchemaName) infer
 	var spec EndpointSpecT
 	switch any(spec).(type) {
 	case endpointspec.ResponsesEndpointSpec, endpointspec.ResponsesCompactEndpointSpec:
+		if schema == filterapi.APISchemaOpenAI || schema == filterapi.APISchemaAzureOpenAI || schema == filterapi.APISchemaAWSOpenAI {
+			return policyTransportResponses
+		}
+	case endpointspec.ResponsesInputTokensEndpointSpec:
+		// Count the input the model would actually receive, platform prompt included.
 		if schema == filterapi.APISchemaOpenAI || schema == filterapi.APISchemaAzureOpenAI {
 			return policyTransportResponses
 		}
+	case endpointspec.MessagesCountTokensEndpointSpec:
+		// Count the input the model would actually receive, platform prompt included. AWS
+		// wraps the Anthropic body in a Bedrock CountTokens envelope, so it keeps
+		// field-based detection and a bound policy fails closed.
+		if schema == filterapi.APISchemaAnthropic || schema == filterapi.APISchemaGCPAnthropic {
+			return policyTransportAnthropic
+		}
+	case endpointspec.TokenizeEndpointSpec:
+		// Tokenizer operations have no prompt the policy could govern.
+		return policyTransportNone
 	case endpointspec.MessagesEndpointSpec:
 		switch schema {
 		case filterapi.APISchemaAnthropic, filterapi.APISchemaGCPAnthropic, filterapi.APISchemaAWSAnthropic:

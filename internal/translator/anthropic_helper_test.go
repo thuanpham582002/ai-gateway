@@ -17,7 +17,9 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
@@ -125,6 +127,61 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 					},
 				},
 			},
+		},
+		{
+			name: "eager_input_streaming true is forwarded",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: []openai.Tool{
+					{
+						Type: "function",
+						Function: &openai.FunctionDefinition{
+							Name:                "get_weather",
+							EagerInputStreaming: ptr.To(true),
+						},
+					},
+				},
+			},
+			expectedTools: []anthropic.ToolUnionParam{
+				{
+					OfTool: &anthropic.ToolParam{
+						Name:                "get_weather",
+						Description:         anthropic.String(""),
+						EagerInputStreaming: anthropic.Bool(true),
+					},
+				},
+			},
+		},
+		{
+			// An explicit false must survive as false rather than collapse into unset, since
+			// Anthropic reads it as "keep buffering" even when the legacy beta header is on.
+			name: "eager_input_streaming false is forwarded, not dropped",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: []openai.Tool{
+					{
+						Type: "function",
+						Function: &openai.FunctionDefinition{
+							Name:                "get_weather",
+							EagerInputStreaming: ptr.To(false),
+						},
+					},
+				},
+			},
+			expectedTools: []anthropic.ToolUnionParam{
+				{
+					OfTool: &anthropic.ToolParam{
+						Name:                "get_weather",
+						Description:         anthropic.String(""),
+						EagerInputStreaming: anthropic.Bool(false),
+					},
+				},
+			},
+		},
+		{
+			name: "eager_input_streaming omitted stays unset",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: openaiTestTool,
+			},
+			expectedTools: anthropicTestTool,
 		},
 		{
 			name: "tool_definition_with_required_field",
@@ -254,42 +311,42 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 			expectErr: true,
 		},
 		{
-			name: "skips function tool with nil function definition",
+			name: "rejects function tool with nil function definition",
 			openAIReq: &openai.ChatCompletionRequest{
 				Tools: []openai.Tool{
 					{
 						Type:     "function",
-						Function: nil, // This tool has the correct type but a nil definition and should be skipped.
-					},
-					{
-						Type:     "function",
-						Function: &openai.FunctionDefinition{Name: "get_weather"}, // This is a valid tool.
+						Function: nil,
 					},
 				},
 			},
-			// We expect only the valid function tool to be translated.
-			expectedTools: []anthropic.ToolUnionParam{
-				{OfTool: &anthropic.ToolParam{Name: "get_weather", Description: anthropic.String("")}},
-			},
-			expectErr: false,
+			expectErr: true,
 		},
 		{
-			name: "skips non-function tools",
+			name: "rejects non-function tools",
 			openAIReq: &openai.ChatCompletionRequest{
 				Tools: []openai.Tool{
 					{
 						Type: "retrieval",
 					},
-					{
-						Type:     "function",
-						Function: &openai.FunctionDefinition{Name: "get_weather"},
-					},
 				},
 			},
-			expectedTools: []anthropic.ToolUnionParam{
-				{OfTool: &anthropic.ToolParam{Name: "get_weather", Description: anthropic.String("")}},
+			expectErr: true,
+		},
+		{
+			name: "maps Anthropic web search tool",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: []openai.Tool{{
+					Type: openai.ToolTypeAnthropicWebSearch,
+					Name: "web_search",
+				}},
 			},
-			expectErr: false,
+			expectedTools: []anthropic.ToolUnionParam{{
+				OfWebSearchTool20260209: &anthropic.WebSearchTool20260209Param{
+					Name: constant.WebSearch("web_search"),
+					Type: constant.WebSearch20260209("web_search_20260209"),
+				},
+			}},
 		},
 		{
 			name: "tool definition without type field",
@@ -463,11 +520,11 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 					require.Equal(t, tt.expectedTools[0].GetName(), tools[0].GetName())
 					require.Equal(t, tt.expectedTools[0].GetType(), tools[0].GetType())
 					require.Equal(t, tt.expectedTools[0].GetDescription(), tools[0].GetDescription())
-					if tt.expectedTools[0].GetInputSchema().Properties != nil {
-						require.Equal(t, tt.expectedTools[0].GetInputSchema().Properties, tools[0].GetInputSchema().Properties)
+					if inputSchema := tt.expectedTools[0].GetInputSchema(); inputSchema != nil && inputSchema.Properties != nil {
+						require.Equal(t, inputSchema.Properties, tools[0].GetInputSchema().Properties)
 					}
-					if tt.expectedTools[0].GetInputSchema().ExtraFields != nil {
-						require.Equal(t, tt.expectedTools[0].GetInputSchema().ExtraFields, tools[0].GetInputSchema().ExtraFields)
+					if inputSchema := tt.expectedTools[0].GetInputSchema(); inputSchema != nil && inputSchema.ExtraFields != nil {
+						require.Equal(t, inputSchema.ExtraFields, tools[0].GetInputSchema().ExtraFields)
 					}
 				}
 			}
@@ -706,53 +763,475 @@ func TestSystemPromptExtractionCoverage(t *testing.T) {
 
 func TestOutputConfigAvailable(t *testing.T) {
 	tests := []struct {
-		name     string
-		model    string
-		expected bool
+		name      string
+		apiSchema filterapi.APISchemaName
+		model     string
+		expected  bool
 	}{
+		// Models supported on both AWS Bedrock (InvokeModel) and GCP Vertex AI.
 		{
-			name:     "claude-sonnet-4-5-20250514 supported",
-			model:    "claude-sonnet-4-5-20250514",
-			expected: true,
+			name:      "claude-sonnet-4-5 supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-sonnet-4-5-20250514",
+			expected:  true,
 		},
 		{
-			name:     "claude-opus-4-6-20250514 supported",
-			model:    "claude-opus-4-6-20250514",
-			expected: true,
+			name:      "claude-sonnet-4-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-sonnet-4-5@20250514",
+			expected:  true,
 		},
 		{
-			name:     "claude-sonnet-4-6-20250514 supported",
-			model:    "claude-sonnet-4-6-20250514",
-			expected: true,
+			name:      "claude-opus-4-6 supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-4-6-20250514",
+			expected:  true,
 		},
 		{
-			name:     "claude-3-sonnet not supported",
-			model:    "claude-3-sonnet",
-			expected: false,
+			name:      "claude-sonnet-4-6 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-sonnet-4-6",
+			expected:  true,
+		},
+		// Newer models: supported on GCP Vertex AI, not on AWS Bedrock (InvokeModel).
+		{
+			name:      "claude-opus-4-7 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-4-7",
+			expected:  true,
 		},
 		{
-			name:     "claude-3.5-sonnet not supported",
-			model:    "claude-3.5-sonnet",
-			expected: false,
+			name:      "claude-opus-4-7 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-4-7",
+			expected:  false,
 		},
 		{
-			name:     "gpt-4 not supported",
-			model:    "gpt-4",
-			expected: false,
+			name:      "claude-opus-4-8 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-4-8",
+			expected:  true,
 		},
 		{
-			name:     "empty model not supported",
-			model:    "",
-			expected: false,
+			name:      "claude-opus-4-8 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-4-8",
+			expected:  false,
+		},
+		{
+			name:      "claude-fable-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-fable-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-fable-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-fable-5",
+			expected:  false,
+		},
+		{
+			name:      "claude-opus-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-opus-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-5",
+			expected:  false,
+		},
+		{
+			name:      "claude-opus-5-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-5-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-opus-5-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-5-5",
+			expected:  false,
+		},
+		// Unsupported models on either backend.
+		{
+			name:      "claude-3-sonnet not supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-3-sonnet",
+			expected:  false,
+		},
+		{
+			name:      "claude-3.5-sonnet not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-3.5-sonnet",
+			expected:  false,
+		},
+		{
+			name:      "gpt-4 not supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "gpt-4",
+			expected:  false,
+		},
+		{
+			name:      "empty model not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "",
+			expected:  false,
+		},
+		// Schemas not wired up to buildAnthropicParams fail closed rather than
+		// falling back to AWS's model list.
+		{
+			name:      "unrecognized schema fails closed",
+			apiSchema: filterapi.APISchemaAnthropic,
+			model:     "claude-sonnet-4-5-20250514",
+			expected:  false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := outputConfigAvailable(tt.model)
+			result := outputConfigAvailable(tt.apiSchema, tt.model)
 			require.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestAnthropicStreamParserTokenUsage_NoDoubleCounting(t *testing.T) {
+	// This test verifies that cache tokens are not double-counted when
+	// both message_start and message_delta report cache token usage.
+	// The Anthropic API reports cumulative totals in message_delta, not
+	// incremental deltas, so we must use Set (override) not Add (accumulate)
+	// for cache tokens from message_delta.
+	tests := []struct {
+		name                       string
+		messageStartInputTokens    int64
+		messageStartCacheRead      int64
+		messageStartCacheCreation  int64
+		messageDeltaInputTokens    *int64
+		messageDeltaCacheRead      *int64
+		messageDeltaCacheCreation  *int64
+		messageDeltaOutputTokens   int64
+		expectedInputTokens        uint32
+		expectedCachedTokens       uint32
+		expectedCacheCreationToken uint32
+		expectedOutputTokens       uint32
+	}{
+		{
+			name:                       "cache tokens in both message_start and message_delta should not double count",
+			messageStartInputTokens:    9,
+			messageStartCacheRead:      1,
+			messageStartCacheCreation:  0,
+			messageDeltaInputTokens:    ptr.To[int64](9),
+			messageDeltaCacheRead:      ptr.To[int64](1),
+			messageDeltaCacheCreation:  ptr.To[int64](0),
+			messageDeltaOutputTokens:   16,
+			expectedInputTokens:        10, // 9 base + 1 cache_read, NOT 11 (9+1+1 double counted)
+			expectedCachedTokens:       1,  // NOT 2 (1+1 double counted)
+			expectedCacheCreationToken: 0,
+			expectedOutputTokens:       16,
+		},
+		{
+			name:                       "cache creation tokens in both message_start and message_delta should not double count",
+			messageStartInputTokens:    5,
+			messageStartCacheRead:      0,
+			messageStartCacheCreation:  3,
+			messageDeltaInputTokens:    ptr.To[int64](5),
+			messageDeltaCacheRead:      ptr.To[int64](0),
+			messageDeltaCacheCreation:  ptr.To[int64](3),
+			messageDeltaOutputTokens:   10,
+			expectedInputTokens:        8, // 5 base + 3 cache_creation, NOT 11
+			expectedCachedTokens:       0,
+			expectedCacheCreationToken: 3, // NOT 6
+			expectedOutputTokens:       10,
+		},
+		{
+			name:                       "both cache_read and cache_creation in both events should not double count",
+			messageStartInputTokens:    9,
+			messageStartCacheRead:      2,
+			messageStartCacheCreation:  3,
+			messageDeltaInputTokens:    ptr.To[int64](9),
+			messageDeltaCacheRead:      ptr.To[int64](2),
+			messageDeltaCacheCreation:  ptr.To[int64](3),
+			messageDeltaOutputTokens:   20,
+			expectedInputTokens:        14, // 9 + 2 + 3, NOT 19 (9+2+3+2+3)
+			expectedCachedTokens:       2,  // NOT 4
+			expectedCacheCreationToken: 3,  // NOT 6
+			expectedOutputTokens:       20,
+		},
+		{
+			name:                       "no cache tokens - baseline correctness",
+			messageStartInputTokens:    9,
+			messageStartCacheRead:      0,
+			messageStartCacheCreation:  0,
+			messageDeltaOutputTokens:   16,
+			expectedInputTokens:        9,
+			expectedCachedTokens:       0,
+			expectedCacheCreationToken: 0,
+			expectedOutputTokens:       16,
+		},
+		{
+			name:                       "cache only in message_start, not in message_delta",
+			messageStartInputTokens:    9,
+			messageStartCacheRead:      5,
+			messageStartCacheCreation:  2,
+			messageDeltaOutputTokens:   16,
+			expectedInputTokens:        16, // 9 + 5 + 2
+			expectedCachedTokens:       5,
+			expectedCacheCreationToken: 2,
+			expectedOutputTokens:       16,
+		},
+		{
+			name:                       "cache tokens only in message_delta are applied",
+			messageStartInputTokens:    9,
+			messageStartCacheRead:      0,
+			messageStartCacheCreation:  0,
+			messageDeltaInputTokens:    ptr.To[int64](9),
+			messageDeltaCacheRead:      ptr.To[int64](5),
+			messageDeltaCacheCreation:  ptr.To[int64](2),
+			messageDeltaOutputTokens:   16,
+			expectedInputTokens:        16, // 9 + 5 + 2 from message_delta
+			expectedCachedTokens:       5,
+			expectedCacheCreationToken: 2,
+			expectedOutputTokens:       16,
+		},
+		{
+			name:                       "corrected cache tokens in message_delta override message_start",
+			messageStartInputTokens:    9,
+			messageStartCacheRead:      5,
+			messageStartCacheCreation:  2,
+			messageDeltaInputTokens:    ptr.To[int64](9),
+			messageDeltaCacheRead:      ptr.To[int64](1),
+			messageDeltaCacheCreation:  ptr.To[int64](0),
+			messageDeltaOutputTokens:   16,
+			expectedInputTokens:        10, // corrected 9 + 1 + 0, NOT stale 9 + 5 + 2
+			expectedCachedTokens:       1,
+			expectedCacheCreationToken: 0,
+			expectedOutputTokens:       16,
+		},
+		{
+			name:                       "message_delta with only cache_read, no input_tokens field",
+			messageStartInputTokens:    10,
+			messageStartCacheRead:      0,
+			messageStartCacheCreation:  0,
+			messageDeltaInputTokens:    nil,              // not present in message_delta
+			messageDeltaCacheRead:      ptr.To[int64](3), // only cache_read in delta
+			messageDeltaCacheCreation:  nil,
+			messageDeltaOutputTokens:   20,
+			expectedInputTokens:        13, // 10 base + 3 cache_read
+			expectedCachedTokens:       3,
+			expectedCacheCreationToken: 0,
+			expectedOutputTokens:       20,
+		},
+		{
+			name:                       "message_delta with only cache_creation, no input_tokens field",
+			messageStartInputTokens:    8,
+			messageStartCacheRead:      0,
+			messageStartCacheCreation:  0,
+			messageDeltaInputTokens:    nil, // not present in message_delta
+			messageDeltaCacheRead:      nil,
+			messageDeltaCacheCreation:  ptr.To[int64](4), // only cache_creation in delta
+			messageDeltaOutputTokens:   15,
+			expectedInputTokens:        12, // 8 base + 4 cache_creation
+			expectedCachedTokens:       0,
+			expectedCacheCreationToken: 4,
+			expectedOutputTokens:       15,
+		},
+		{
+			name:                       "message_delta with both cache fields but no input_tokens field",
+			messageStartInputTokens:    7,
+			messageStartCacheRead:      0,
+			messageStartCacheCreation:  0,
+			messageDeltaInputTokens:    nil, // not present in message_delta
+			messageDeltaCacheRead:      ptr.To[int64](2),
+			messageDeltaCacheCreation:  ptr.To[int64](3),
+			messageDeltaOutputTokens:   12,
+			expectedInputTokens:        12, // 7 base + 2 cache_read + 3 cache_creation
+			expectedCachedTokens:       2,
+			expectedCacheCreationToken: 3,
+			expectedOutputTokens:       12,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := newAnthropicStreamParser("test-model")
+
+			messageDeltaUsageFields := []string{fmt.Sprintf(`"output_tokens":%d`, tt.messageDeltaOutputTokens)}
+			if tt.messageDeltaInputTokens != nil {
+				messageDeltaUsageFields = append(messageDeltaUsageFields, fmt.Sprintf(`"input_tokens":%d`, *tt.messageDeltaInputTokens))
+			}
+			if tt.messageDeltaCacheRead != nil {
+				messageDeltaUsageFields = append(messageDeltaUsageFields, fmt.Sprintf(`"cache_read_input_tokens":%d`, *tt.messageDeltaCacheRead))
+			}
+			if tt.messageDeltaCacheCreation != nil {
+				messageDeltaUsageFields = append(messageDeltaUsageFields, fmt.Sprintf(`"cache_creation_input_tokens":%d`, *tt.messageDeltaCacheCreation))
+			}
+
+			// Build the SSE stream with message_start and message_delta events.
+			sseStream := fmt.Sprintf(`event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{%s}}
+
+event: message_stop
+data: {"type":"message_stop"}
+`,
+				tt.messageStartInputTokens,
+				tt.messageStartCacheRead,
+				tt.messageStartCacheCreation,
+				strings.Join(messageDeltaUsageFields, ","),
+			)
+
+			_, _, tokenUsage, _, err := parser.Process(strings.NewReader(sseStream), true, nil)
+			require.NoError(t, err)
+
+			inputTokens, inputSet := tokenUsage.InputTokens()
+			cachedTokens, cachedSet := tokenUsage.CachedInputTokens()
+			cacheCreationTokens, cacheCreationSet := tokenUsage.CacheCreationInputTokens()
+			outputTokens, outputSet := tokenUsage.OutputTokens()
+
+			assert.True(t, inputSet, "input tokens should be set")
+			assert.Equal(t, tt.expectedInputTokens, inputTokens, "input tokens mismatch")
+			assert.True(t, cachedSet, "cached tokens should be set")
+			assert.Equal(t, tt.expectedCachedTokens, cachedTokens, "cached tokens mismatch")
+			assert.True(t, cacheCreationSet, "cache creation tokens should be set")
+			assert.Equal(t, tt.expectedCacheCreationToken, cacheCreationTokens, "cache creation tokens mismatch")
+			assert.True(t, outputSet, "output tokens should be set")
+			assert.Equal(t, tt.expectedOutputTokens, outputTokens, "output tokens mismatch")
+		})
+	}
+}
+
+func TestAnthropicStreamParserTokenUsage_MessageDeltaNoUsagePreservesPrior(t *testing.T) {
+	// A later message_delta that omits usage must NOT clobber output/reasoning
+	// tokens set by an earlier message_delta. The SDK's MessageDeltaUsage uses
+	// non-pointer int64 fields that default to 0 when absent, so the parser must
+	// use presence (Valid()) rather than a bare value check — otherwise the
+	// zero default would overwrite a previously set non-zero count.
+	parser := newAnthropicStreamParser("test-model")
+
+	sseStream := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":16,"output_tokens_details":{"thinking_tokens":4}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}}
+
+event: message_stop
+data: {"type":"message_stop"}
+`
+
+	_, _, tokenUsage, _, err := parser.Process(strings.NewReader(sseStream), true, nil)
+	require.NoError(t, err)
+
+	inputTokens, inputSet := tokenUsage.InputTokens()
+	outputTokens, outputSet := tokenUsage.OutputTokens()
+	reasoningTokens, reasoningSet := tokenUsage.ReasoningTokens()
+
+	assert.True(t, inputSet, "input tokens should be set")
+	assert.Equal(t, uint32(10), inputTokens, "input tokens should be from message_start")
+	// The first message_delta sets output_tokens=16; the second message_delta has
+	// no usage field and must not zero it out.
+	assert.True(t, outputSet, "output tokens should be set from the first message_delta")
+	assert.Equal(t, uint32(16), outputTokens, "later no-usage message_delta must not zero out output tokens")
+	assert.True(t, reasoningSet, "reasoning tokens should be set from the first message_delta")
+	assert.Equal(t, uint32(4), reasoningTokens, "later no-usage message_delta must not zero out reasoning tokens")
+}
+
+func TestAnthropicStreamParserTokenUsage_MessageDeltaCacheWhenInputAlreadyHasCache(t *testing.T) {
+	// Test the case where message_start has cache tokens and input_tokens,
+	// and message_delta provides cache tokens but NOT input_tokens.
+	// The code must subtract the existing cache tokens from the base input_tokens
+	// before adding the new cache tokens from message_delta.
+	parser := newAnthropicStreamParser("test-model")
+
+	sseStream := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":3,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"cache_read_input_tokens":7,"cache_creation_input_tokens":2}}
+
+event: message_stop
+data: {"type":"message_stop"}
+`
+
+	_, _, tokenUsage, _, err := parser.Process(strings.NewReader(sseStream), true, nil)
+	require.NoError(t, err)
+
+	inputTokens, inputSet := tokenUsage.InputTokens()
+	cachedTokens, cachedSet := tokenUsage.CachedInputTokens()
+	cacheCreationTokens, cacheCreationSet := tokenUsage.CacheCreationInputTokens()
+
+	assert.True(t, inputSet, "input tokens should be set")
+	// message_start: inputTokens is set to 20+5+3=28 (total)
+	// message_delta without input_tokens field:
+	//   - baseInputTokens = 28 (total) - 5 (old cache_read) - 3 (old cache_creation) = 20 (base)
+	//   - Then add new cache: 20 + 7 (new cache_read) + 2 (new cache_creation) = 29
+	assert.Equal(t, uint32(29), inputTokens, "input tokens should be 29 (20 base + 7 cache_read + 2 cache_creation)")
+	assert.True(t, cachedSet, "cached tokens should be set")
+	assert.Equal(t, uint32(7), cachedTokens, "cached tokens should be from message_delta (7)")
+	assert.True(t, cacheCreationSet, "cache creation tokens should be set")
+	assert.Equal(t, uint32(2), cacheCreationTokens, "cache creation tokens should be from message_delta (2)")
+}
+
+func TestAnthropicStreamParserTokenUsage_MessageDeltaInvalidJSON(t *testing.T) {
+	// Test that message_delta with invalid JSON in usage fields returns an error
+	parser := newAnthropicStreamParser("test-model")
+
+	sseStream := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":"invalid"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+`
+
+	_, _, _, _, err := parser.Process(strings.NewReader(sseStream), true, nil)
+	// Should return error due to invalid JSON in usage field
+	require.Error(t, err, "should return error for invalid JSON in message_delta usage")
+	assert.Contains(t, err.Error(), "unmarshal message_delta usage fields", "error message should mention message_delta usage unmarshal")
 }
 
 func TestEffortAvailable(t *testing.T) {
@@ -784,6 +1263,16 @@ func TestEffortAvailable(t *testing.T) {
 		{
 			name:     "claude-mythos-preview supported",
 			model:    "claude-mythos-preview",
+			expected: true,
+		},
+		{
+			name:     "claude-opus-5 supported",
+			model:    "claude-opus-5",
+			expected: true,
+		},
+		{
+			name:     "claude-opus-5-5 supported",
+			model:    "claude-opus-5-5",
 			expected: true,
 		},
 		{
@@ -819,13 +1308,15 @@ func TestEffortAvailable(t *testing.T) {
 func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 	tests := []struct {
 		name           string
+		apiSchema      filterapi.APISchemaName
 		request        *openai.ChatCompletionRequest
 		expectSchema   bool
 		expectedSchema map[string]any
 		expectErr      bool
 	}{
 		{
-			name: "structured output with json_schema on supported model",
+			name:      "structured output with json_schema on supported model",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-sonnet-4-5-20250514",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -856,7 +1347,8 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		},
 		{
-			name: "structured output skipped on unsupported model",
+			name:      "structured output skipped on unsupported model",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-3-sonnet",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -879,7 +1371,8 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			expectSchema: false,
 		},
 		{
-			name: "no response format",
+			name:      "no response format",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-sonnet-4-5-20250514",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -893,7 +1386,8 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			expectSchema: false,
 		},
 		{
-			name: "invalid json schema returns error",
+			name:      "invalid json schema returns error",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-sonnet-4-5-20250514",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -915,11 +1409,98 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 			expectErr: true,
 		},
+		{
+			name:      "structured output enabled on GCP for supported model",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			request: &openai.ChatCompletionRequest{
+				Model:               "claude-sonnet-4-6",
+				MaxCompletionTokens: ptr.To(int64(1024)),
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    "user",
+						Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+					}},
+				},
+				ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+					OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+						Type: "json_schema",
+						JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+							Name:   "test_schema",
+							Schema: []byte(`{"type":"object","properties":{"name":{"type":"string"}}}`),
+						},
+					},
+				},
+			},
+			expectSchema: true,
+			expectedSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type": "string",
+					},
+				},
+			},
+		},
+		{
+			// claude-opus-4-8 is supported on GCP Vertex AI but not on AWS Bedrock
+			// (InvokeModel), so structured output must be enabled here.
+			name:      "structured output enabled on GCP for GCP-only model",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			request: &openai.ChatCompletionRequest{
+				Model:               "claude-opus-4-8",
+				MaxCompletionTokens: ptr.To(int64(1024)),
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    "user",
+						Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+					}},
+				},
+				ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+					OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+						Type: "json_schema",
+						JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+							Name:   "test_schema",
+							Schema: []byte(`{"type":"object"}`),
+						},
+					},
+				},
+			},
+			expectSchema: true,
+			expectedSchema: map[string]any{
+				"type": "object",
+			},
+		},
+		{
+			// Mirror of the case above: the same GCP-only model must NOT enable
+			// structured output on the AWS Bedrock (InvokeModel) path.
+			name:      "structured output skipped on AWS for GCP-only model",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			request: &openai.ChatCompletionRequest{
+				Model:               "claude-opus-4-8",
+				MaxCompletionTokens: ptr.To(int64(1024)),
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    "user",
+						Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+					}},
+				},
+				ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+					OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+						Type: "json_schema",
+						JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+							Name:   "test_schema",
+							Schema: []byte(`{"type":"object"}`),
+						},
+					},
+				},
+			},
+			expectSchema: false,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			params, err := buildAnthropicParams(tt.request, "AWSAnthropic", "")
+			params, err := buildAnthropicParams(tt.request, tt.apiSchema, "")
 
 			if tt.expectErr {
 				require.Error(t, err)
@@ -941,7 +1522,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 
 	t.Run("structured output enabled via modelNameOverride when request model is custom", func(t *testing.T) {
 		request := &openai.ChatCompletionRequest{
-			Model:               "my-custom-model", // User-defined name that doesn't match outputConfigModels.
+			Model:               "my-custom-model", // User-defined name that doesn't match any supported model identifier.
 			MaxCompletionTokens: ptr.To(int64(1024)),
 			Messages: []openai.ChatCompletionMessageParamUnion{
 				{OfUser: &openai.ChatCompletionUserMessageParam{
@@ -960,12 +1541,42 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		}
 		// The modelNameOverride contains a recognized model identifier.
-		params, err := buildAnthropicParams(request, "AWSAnthropic", "us.anthropic.claude-sonnet-4-5-20250514-v1:0")
+		params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "us.anthropic.claude-sonnet-4-5-20250514-v1:0")
 		require.NoError(t, err)
 		require.NotNil(t, params)
 		require.NotNil(t, params.OutputConfig.Format.Schema)
 		require.Equal(t, constant.JSONSchema("json_schema"), params.OutputConfig.Format.Type)
 	})
+}
+
+func TestBuildAnthropicParamsPreservesStructuredOutputPropertyOrder(t *testing.T) {
+	rawSchema := json.RawMessage(`{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"},"middle":{"type":"boolean"}},"required":["zeta","alpha","middle"]}`)
+	request := &openai.ChatCompletionRequest{
+		Model:               "claude-sonnet-4-6",
+		MaxCompletionTokens: ptr.To(int64(1024)),
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			{OfUser: &openai.ChatCompletionUserMessageParam{
+				Role:    "user",
+				Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+			}},
+		},
+		ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+			OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+				Type: "json_schema",
+				JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+					Name:   "ordered_schema",
+					Schema: rawSchema,
+				},
+			},
+		},
+	}
+
+	params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "")
+	require.NoError(t, err)
+
+	body, err := json.Marshal(params)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"schema":`+string(rawSchema))
 }
 
 func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
@@ -1097,7 +1708,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			params, err := buildAnthropicParams(tt.request, "AWSAnthropic", "")
+			params, err := buildAnthropicParams(tt.request, filterapi.APISchemaAWSAnthropic, "")
 			require.NoError(t, err)
 			require.NotNil(t, params)
 			require.Equal(t, tt.expectedEffort, params.OutputConfig.Effort)
@@ -1116,7 +1727,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 				}},
 			},
 		}
-		_, err := buildAnthropicParams(request, "AWSAnthropic", "")
+		_, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "")
 		require.Error(t, err)
 		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 		require.Contains(t, err.Error(), "unsupported reasoning effort level")
@@ -1135,7 +1746,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 			},
 		}
 		// The modelNameOverride contains a recognized model identifier.
-		params, err := buildAnthropicParams(request, "AWSAnthropic", "us.anthropic.claude-opus-4-5-20250514-v1:0")
+		params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "us.anthropic.claude-opus-4-5-20250514-v1:0")
 		require.NoError(t, err)
 		require.NotNil(t, params)
 		require.Equal(t, anthropic.OutputConfigEffortHigh, params.OutputConfig.Effort)
@@ -1154,7 +1765,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 			},
 		}
 		// The modelNameOverride points to an unsupported model.
-		params, err := buildAnthropicParams(request, "AWSAnthropic", "us.anthropic.claude-3-sonnet-20240229-v1:0")
+		params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "us.anthropic.claude-3-sonnet-20240229-v1:0")
 		require.NoError(t, err)
 		require.NotNil(t, params)
 		require.Equal(t, anthropic.OutputConfigEffort(""), params.OutputConfig.Effort)
@@ -1304,4 +1915,207 @@ func splitSSEEvents(data string) []string {
 		}
 	}
 	return events
+}
+
+func TestOpenAIToAnthropicMessages_ToolResultCacheControl(t *testing.T) {
+	ephemeral := anthropic.CacheControlEphemeralParam{Type: constant.ValueOf[constant.Ephemeral]()}
+
+	t.Run("string content with message-level cache_control", func(t *testing.T) {
+		msgs, system, err := openAIToAnthropicMessages([]openai.ChatCompletionMessageParamUnion{
+			{OfTool: &openai.ChatCompletionToolMessageParam{
+				Role:       openai.ChatMessageRoleTool,
+				ToolCallID: "toolu_1",
+				Content:    openai.ContentUnion{Value: "search results"},
+				AnthropicContentFields: &openai.AnthropicContentFields{
+					CacheControl: ephemeral,
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.Empty(t, system)
+		require.Len(t, msgs, 1)
+		require.Len(t, msgs[0].Content, 1)
+		require.NotNil(t, msgs[0].Content[0].OfToolResult)
+		require.Equal(t, "toolu_1", msgs[0].Content[0].OfToolResult.ToolUseID)
+		require.Equal(t, ephemeral, msgs[0].Content[0].OfToolResult.CacheControl)
+	})
+
+	t.Run("multipart content with message-level cache_control", func(t *testing.T) {
+		msgs, _, err := openAIToAnthropicMessages([]openai.ChatCompletionMessageParamUnion{
+			{OfTool: &openai.ChatCompletionToolMessageParam{
+				Role:       openai.ChatMessageRoleTool,
+				ToolCallID: "toolu_2",
+				Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
+					{Type: "text", Text: "part one"},
+					{Type: "text", Text: "part two"},
+				}},
+				AnthropicContentFields: &openai.AnthropicContentFields{
+					CacheControl: ephemeral,
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+		require.NotNil(t, msgs[0].Content[0].OfToolResult)
+		require.Equal(t, ephemeral, msgs[0].Content[0].OfToolResult.CacheControl)
+		require.Len(t, msgs[0].Content[0].OfToolResult.Content, 2)
+	})
+
+	t.Run("consecutive tool results preserve per-message cache markers", func(t *testing.T) {
+		msgs, _, err := openAIToAnthropicMessages([]openai.ChatCompletionMessageParamUnion{
+			{OfTool: &openai.ChatCompletionToolMessageParam{
+				Role:       openai.ChatMessageRoleTool,
+				ToolCallID: "toolu_a",
+				Content:    openai.ContentUnion{Value: "first"},
+			}},
+			{OfTool: &openai.ChatCompletionToolMessageParam{
+				Role:       openai.ChatMessageRoleTool,
+				ToolCallID: "toolu_b",
+				Content:    openai.ContentUnion{Value: "second"},
+				AnthropicContentFields: &openai.AnthropicContentFields{
+					CacheControl: ephemeral,
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+		require.Len(t, msgs[0].Content, 2)
+		require.Equal(t, anthropic.CacheControlEphemeralParam{}, msgs[0].Content[0].OfToolResult.CacheControl)
+		require.Equal(t, ephemeral, msgs[0].Content[1].OfToolResult.CacheControl)
+	})
+
+	t.Run("unmarked tool result has no cache_control", func(t *testing.T) {
+		msgs, _, err := openAIToAnthropicMessages([]openai.ChatCompletionMessageParamUnion{
+			{OfTool: &openai.ChatCompletionToolMessageParam{
+				Role:       openai.ChatMessageRoleTool,
+				ToolCallID: "toolu_plain",
+				Content:    openai.ContentUnion{Value: "plain result"},
+			}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, anthropic.CacheControlEphemeralParam{}, msgs[0].Content[0].OfToolResult.CacheControl)
+	})
+
+	t.Run("content-part cache_control still applies when message-level is absent", func(t *testing.T) {
+		msgs, _, err := openAIToAnthropicMessages([]openai.ChatCompletionMessageParamUnion{
+			{OfTool: &openai.ChatCompletionToolMessageParam{
+				Role:       openai.ChatMessageRoleTool,
+				ToolCallID: "toolu_part",
+				Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
+					{
+						Type: "text",
+						Text: "cached via content part",
+						AnthropicContentFields: &openai.AnthropicContentFields{
+							CacheControl: ephemeral,
+						},
+					},
+				}},
+			}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, ephemeral, msgs[0].Content[0].OfToolResult.CacheControl)
+	})
+}
+
+// The space after the SSE field colon is optional per the specification, and some
+// Anthropic-compatible backends omit it on both "event:" and "data:" lines. The
+// parser must still recognize the events and yield usage.
+func TestAnthropicStreamParser_NoSpaceAfterColon(t *testing.T) {
+	p := newAnthropicStreamParser("claude-sonnet-4-5")
+
+	const stream = `event:message_start
+data:{"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"cache_read_input_tokens":1,"cache_creation_input_tokens":0,"output_tokens":0}}}
+
+event:message_delta
+data:{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":16}}
+
+event:message_stop
+data:{"type":"message_stop"}
+
+`
+
+	_, _, tokenUsage, _, err := p.Process(strings.NewReader(stream), true, nil)
+	require.NoError(t, err)
+
+	input, ok := tokenUsage.InputTokens()
+	require.True(t, ok, "input tokens were not extracted")
+	require.Equal(t, uint32(10), input)
+	output, ok := tokenUsage.OutputTokens()
+	require.True(t, ok, "output tokens were not extracted")
+	require.Equal(t, uint32(16), output)
+}
+
+// TestAnthropicStreamParser_ThinkingDelta asserts that extended thinking
+// content reaches the OpenAI stream. text_delta and thinking_delta are
+// separate variants of RawContentBlockDeltaUnion and carry their payload
+// in different fields, so reading .Text for both streams every thinking
+// token as an empty string.
+func TestAnthropicStreamParser_ThinkingDelta(t *testing.T) {
+	p := newAnthropicStreamParser("claude-sonnet-4-5")
+
+	const stream = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me work through it. "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two plus two is four."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"4"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":16}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+
+	_, body, _, _, err := p.Process(strings.NewReader(stream), true, nil)
+	require.NoError(t, err)
+
+	contents := streamedContent(t, body)
+	require.Equal(t, []string{
+		"Let me work through it. ",
+		"Two plus two is four.",
+		"4",
+	}, contents, "thinking content is dropped: every thinking_delta arrives as an empty string")
+}
+
+// streamedContent collects the non-empty delta.content values from an
+// OpenAI SSE stream, in order.
+func streamedContent(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for line := range strings.SplitSeq(string(body), "\n") {
+		payload, ok := strings.CutPrefix(line, "data: ")
+		if !ok || payload == "[DONE]" {
+			continue
+		}
+		var chunk openai.ChatCompletionResponseChunk
+		require.NoError(t, json.Unmarshal([]byte(payload), &chunk), "payload: %s", payload)
+		for _, c := range chunk.Choices {
+			if c.Delta != nil && c.Delta.Content != nil && *c.Delta.Content != "" {
+				out = append(out, *c.Delta.Content)
+			}
+		}
+	}
+	return out
 }

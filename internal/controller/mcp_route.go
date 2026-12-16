@@ -86,14 +86,28 @@ func (c *MCPRouteController) Reconcile(ctx context.Context, req reconcile.Reques
 // syncMCPRoute is the main logic for reconciling the MCPRoute resource.
 // This is decoupled from the Reconcile method to centralize the error handling and status updates.
 func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
-	if handleFinalizer(ctx, c.client, c.logger, mcpRoute, c.syncGateways) { // Propagate the MCPRoute deletion all the way up to relevant Gateways.
+	// On deletion, propagate to the referenced Gateways and clean up the shared Backend if this
+	// is the last MCPRoute in the namespace.
+	if handleFinalizer(ctx, c.client, c.logger, mcpRoute, c.onMCPRouteDeleted) {
 		return nil
 	}
 
-	// Ensure the MCP proxy Backend exists before creating/updating the HTTPRoute.
-	if err := c.ensureMCPProxyBackend(ctx, mcpRoute); err != nil {
+	// Validate prefixMode=Never (whether set per-backend or inherited from the route-level
+	// default): each effectively-Never backend must declare toolSelector.include, and tool
+	// names must be unique across all effectively-Never backends on the route.
+	if err := validatePerBackendPrefixMode(mcpRoute); err != nil {
+		return err
+	}
+
+	// Ensure the shared per-namespace MCP proxy Backend exists before creating/updating the HTTPRoute.
+	sharedBackendName, err := c.ensureMCPProxyBackend(ctx, mcpRoute.Namespace)
+	if err != nil {
 		return fmt.Errorf("failed to ensure MCP proxy Backend: %w", err)
 	}
+
+	// Clean up the old per-MCPRoute Backend left from before the shared-Backend refactor.
+	c.deleteOldMCPRouteBackend(ctx, mcpRoute)
+
 	c.logger.Info("Syncing MCPRoute", "namespace", mcpRoute.Namespace, "name", mcpRoute.Name)
 
 	// First, we create or update the main HTTPRoute that routes to the MCP proxy.
@@ -103,7 +117,7 @@ func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1
 	if err != nil {
 		return fmt.Errorf("failed to get or create HTTPRoute: %w", err)
 	}
-	if err = c.newMainHTTPRoute(mainHTTPRoute, mcpRoute); err != nil {
+	if err = c.newMainHTTPRoute(mainHTTPRoute, mcpRoute, sharedBackendName); err != nil {
 		return fmt.Errorf("failed to construct a new HTTPRoute: %w", err)
 	}
 
@@ -267,7 +281,7 @@ func (c *MCPRouteController) deleteOrphanedPerBackendResources(ctx context.Conte
 }
 
 // newMainHTTPRoute updates the main HTTPRoute with the MCPRoute.
-func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *aigv1b1.MCPRoute) error {
+func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *aigv1b1.MCPRoute, backendName string) error {
 	// This routes incoming MCP client requests to the MCP proxy in the ext proc.
 	servingPath := ptr.Deref(mcpRoute.Spec.Path, defaultMCPPath)
 	rules := []gwapiv1.HTTPRouteRule{{
@@ -286,7 +300,7 @@ func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *
 					BackendObjectReference: gwapiv1.BackendObjectReference{
 						Group:     ptr.To(gwapiv1.Group("gateway.envoyproxy.io")),
 						Kind:      ptr.To(gwapiv1.Kind("Backend")),
-						Name:      gwapiv1.ObjectName(mcpProxyBackendName(mcpRoute)),
+						Name:      gwapiv1.ObjectName(backendName),
 						Namespace: ptr.To(gwapiv1.Namespace(mcpRoute.Namespace)),
 						Port:      ptr.To(gwapiv1.PortNumber(internalapi.MCPProxyPort)),
 					},
@@ -334,6 +348,7 @@ func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *
 						Type:  ptr.To(gwapiv1.PathMatchExact),
 						Value: ptr.To(protectedResourceSuffixPath),
 					},
+					Headers: mcpRoute.Spec.Headers,
 				},
 			},
 			Filters: []gwapiv1.HTTPRouteFilter{
@@ -364,6 +379,7 @@ func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *
 						Type:  ptr.To(gwapiv1.PathMatchExact),
 						Value: ptr.To(authServerSuffixPath),
 					},
+					Headers: mcpRoute.Spec.Headers,
 				},
 			},
 			Filters: []gwapiv1.HTTPRouteFilter{
@@ -387,6 +403,7 @@ func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *
 						Type:  ptr.To(gwapiv1.PathMatchExact),
 						Value: ptr.To(authServerSuffixPathOIDC),
 					},
+					Headers: mcpRoute.Spec.Headers,
 				},
 			},
 			Filters: []gwapiv1.HTTPRouteFilter{
@@ -404,6 +421,13 @@ func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *
 	}
 	dst.Spec.Rules = rules
 
+	copyMCPRouteMetadataToHTTPRoute(dst, mcpRoute)
+	return nil
+}
+
+// copyMCPRouteMetadataToHTTPRoute copies the MCPRoute's labels, annotations, parent references, and hostnames
+// onto the generated HTTPRoute. It is shared by newMainHTTPRoute and newPerBackendRefHTTPRoute.
+func copyMCPRouteMetadataToHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *aigv1b1.MCPRoute) {
 	// Initialize labels and annotations maps if they don't exist.
 	if dst.Labels == nil {
 		dst.Labels = make(map[string]string)
@@ -422,10 +446,13 @@ func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *
 		dst.Annotations[k] = v
 	}
 
-	// Mark this HTTPRoute as generated by the MCP Gateway controller with the hash of the backend refs so that
+	// Mark this HTTPRoute as generated by the MCP Gateway controller so that
 	// this will invoke an extension server update.
 	dst.Spec.ParentRefs = mcpRoute.Spec.ParentRefs
-	return nil
+	// Carry the MCPRoute's hostnames onto the HTTPRoute so the route lands in the per-host
+	// virtual host (mirrors AIGatewayRoute). Without this the MCP route is host-less and
+	// stranded in the wildcard vhost, shadowed by host-scoped inference routes -> /mcp 404s.
+	dst.Spec.Hostnames = mcpRoute.Spec.Hostnames
 }
 
 // newPerBackendRefHTTPRoute creates an HTTPRoute for each backend reference in the MCPRoute.
@@ -441,27 +468,7 @@ func (c *MCPRouteController) newPerBackendRefHTTPRoute(ctx context.Context, dst 
 	}
 	dst.Spec.Rules = []gwapiv1.HTTPRouteRule{mcpBackendToHTTPRouteRule}
 
-	// Initialize labels and annotations maps if they don't exist.
-	if dst.Labels == nil {
-		dst.Labels = make(map[string]string)
-	}
-	if dst.Annotations == nil {
-		dst.Annotations = make(map[string]string)
-	}
-
-	// Copy labels from MCPRoute to HTTPRoute.
-	for k, v := range mcpRoute.Labels {
-		dst.Labels[k] = v
-	}
-
-	// Copy non-controller annotations from MCPRoute to HTTPRoute.
-	for k, v := range mcpRoute.Annotations {
-		dst.Annotations[k] = v
-	}
-
-	// Mark this HTTPRoute as generated by the MCP Gateway controller with the hash of the backend refs so that
-	// this will invoke an extension server update.
-	dst.Spec.ParentRefs = mcpRoute.Spec.ParentRefs
+	copyMCPRouteMetadataToHTTPRoute(dst, mcpRoute)
 	return nil
 }
 
@@ -516,15 +523,28 @@ func (c *MCPRouteController) updateMCPRouteStatus(ctx context.Context, route *ai
 	}
 }
 
-// ensureMCPProxyBackend ensures that the MCP proxy Backend resource exists.
-// This Backend is used by the HTTPRoute to route MCP requests to the ext proc MCP proxy.
-// It only creates the Backend once - subsequent calls are no-ops if the Backend already exists.
-func (c *MCPRouteController) ensureMCPProxyBackend(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
-	name := mcpProxyBackendName(mcpRoute)
+// mcpProxySharedBackendName is the fixed name of the shared MCP proxy Backend. One Backend per
+// namespace is shared by every MCPRoute in that namespace, across all the Gateways they attach to.
+// The extension server rewrites the generated cluster to the in-pod proxy regardless of this
+// Backend's endpoint (see modifyMCPGatewayGeneratedCluster), so a single placeholder suffices.
+const mcpProxySharedBackendName = internalapi.MCPGeneratedResourceCommonPrefix + "proxy"
+
+// ensureMCPProxyBackend ensures that the shared MCP proxy Backend exists in the given namespace.
+// It is referenced by every main HTTPRoute in the namespace and lives in the same namespace as
+// those HTTPRoutes, so the reference is valid for any number of parent Gateways (including
+// cross-namespace ones). It is intentionally not owned by an MCPRoute or Gateway — a single
+// MCPRoute/Gateway is not a correct owner when the Backend is shared; instead it is tagged with the
+// managed-by label so cleanupSharedMCPProxyBackend can tell it apart from a user-provided Backend.
+//
+// Because the Backend has no owner reference it is not watched (the controller builder no longer
+// Owns Backends); this call runs on every MCPRoute reconcile, so an out-of-band deletion self-heals
+// on the next reconcile of any MCPRoute in the namespace. Returns the Backend's name.
+func (c *MCPRouteController) ensureMCPProxyBackend(ctx context.Context, namespace string) (string, error) {
+	name := mcpProxySharedBackendName
 	var backend egv1a1.Backend
-	err := c.client.Get(ctx, client.ObjectKey{Name: name, Namespace: mcpRoute.Namespace}, &backend)
+	err := c.client.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, &backend)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to get MCP proxy Backend: %w", err)
+		return "", fmt.Errorf("failed to get MCP proxy Backend: %w", err)
 	}
 
 	if apierrors.IsNotFound(err) {
@@ -532,7 +552,8 @@ func (c *MCPRouteController) ensureMCPProxyBackend(ctx context.Context, mcpRoute
 		backend = egv1a1.Backend{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
-				Namespace: mcpRoute.Namespace,
+				Namespace: namespace,
+				Labels:    map[string]string{managedByLabel: managedByValue},
 			},
 			Spec: egv1a1.BackendSpec{
 				Endpoints: []egv1a1.BackendEndpoint{
@@ -545,22 +566,89 @@ func (c *MCPRouteController) ensureMCPProxyBackend(ctx context.Context, mcpRoute
 				},
 			},
 		}
-		// Set owner reference to mcpRoute for garbage collection.
-		if err = ctrlutil.SetControllerReference(mcpRoute, &backend, c.client.Scheme()); err != nil {
-			panic(fmt.Errorf("BUG: failed to set controller reference for MCP proxy Backend: %w", err))
-		}
-
-		c.logger.Info("Creating MCP proxy Backend", "namespace", mcpRoute.Namespace, "name", name)
-		if err = c.client.Create(ctx, &backend); err != nil {
-			return fmt.Errorf("failed to create MCP proxy Backend: %w", err)
+		c.logger.Info("Creating shared MCP proxy Backend", "namespace", namespace, "name", name)
+		if err = c.client.Create(ctx, &backend); err != nil && !apierrors.IsAlreadyExists(err) {
+			// AlreadyExists: a concurrent MCPRoute reconcile in the same namespace created it; fine.
+			return "", fmt.Errorf("failed to create MCP proxy Backend: %w", err)
 		}
 	}
 
-	return nil
+	return name, nil
 }
 
-func mcpProxyBackendName(mcpRoute *aigv1b1.MCPRoute) string {
-	return fmt.Sprintf("%s-%s-mcp-proxy", mcpRoute.Namespace, mcpRoute.Name)
+// onMCPRouteDeleted runs from the finalizer when an MCPRoute is being deleted: it propagates the
+// deletion to the referenced Gateways and, if this was the last live MCPRoute in the namespace,
+// removes the shared MCP proxy Backend.
+func (c *MCPRouteController) onMCPRouteDeleted(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
+	// Run the shared-Backend cleanup even if propagating to Gateways fails. handleFinalizer removes
+	// the finalizer regardless of the returned error, so this is the only chance to avoid leaking
+	// the Backend; skipping it on a transient syncGateways error would orphan it for good.
+	syncErr := c.syncGateways(ctx, mcpRoute)
+	c.cleanupSharedMCPProxyBackend(ctx, mcpRoute)
+	return syncErr
+}
+
+// cleanupSharedMCPProxyBackend deletes the shared MCP proxy Backend once the MCPRoute being
+// deleted is the last live one in its namespace. Best-effort: if a concurrent delete leaves the
+// Backend behind it is harmless — it is a single placeholder and the next MCPRoute in the
+// namespace reuses it via ensureMCPProxyBackend.
+func (c *MCPRouteController) cleanupSharedMCPProxyBackend(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) {
+	var routes aigv1b1.MCPRouteList
+	if err := c.client.List(ctx, &routes, client.InNamespace(mcpRoute.Namespace)); err != nil {
+		c.logger.Error(err, "failed to list MCPRoutes for shared Backend cleanup", "namespace", mcpRoute.Namespace)
+		return
+	}
+	for i := range routes.Items {
+		r := &routes.Items[i]
+		// Keep the Backend if any other MCPRoute in the namespace is still live (not being deleted).
+		// The list is namespace-scoped, so name uniquely identifies the route being deleted.
+		if r.Name != mcpRoute.Name && r.GetDeletionTimestamp().IsZero() {
+			return
+		}
+	}
+	// Fetch first and only delete a Backend we created: a user may own a Backend that happens to
+	// share the fixed name, and it lacks our managed-by label. Deleting it would not be ours to do.
+	var backend egv1a1.Backend
+	if err := c.client.Get(ctx, client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: mcpRoute.Namespace}, &backend); err != nil {
+		if !apierrors.IsNotFound(err) {
+			c.logger.Error(err, "failed to get shared MCP proxy Backend for cleanup", "name", mcpProxySharedBackendName)
+		}
+		return
+	}
+	if backend.Labels[managedByLabel] != managedByValue {
+		return // Not created by us — leave it alone.
+	}
+	// The owned main HTTPRoute that references this Backend is garbage-collected asynchronously after
+	// the MCPRoute is gone, so there is a brief window where it dangles; harmless, as the whole route
+	// is being torn down.
+	c.logger.Info("Deleting shared MCP proxy Backend (last MCPRoute in namespace removed)",
+		"namespace", mcpRoute.Namespace, "name", mcpProxySharedBackendName)
+	if err := c.client.Delete(ctx, &backend); err != nil && !apierrors.IsNotFound(err) {
+		c.logger.Error(err, "failed to delete shared MCP proxy Backend", "name", mcpProxySharedBackendName)
+	}
+}
+
+// deleteOldMCPRouteBackend deletes the legacy per-MCPRoute Backend if it still exists and is
+// owned by this MCPRoute. This is a one-time migration cleanup from the old naming scheme
+// ({ns}-{routeName}-mcp-proxy) to the shared per-namespace Backend (ai-eg-mcp-proxy).
+func (c *MCPRouteController) deleteOldMCPRouteBackend(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) {
+	oldName := fmt.Sprintf("%s-%s-mcp-proxy", mcpRoute.Namespace, mcpRoute.Name)
+	if oldName == mcpProxySharedBackendName {
+		return // Degenerate name collision (e.g. ns "ai"/route "eg"); never touch the shared Backend here.
+	}
+	var backend egv1a1.Backend
+	if err := c.client.Get(ctx, client.ObjectKey{Name: oldName, Namespace: mcpRoute.Namespace}, &backend); err != nil {
+		return // Already gone or unreadable — nothing to do.
+	}
+	// Only delete if this MCPRoute is the controller owner; skip the shared (owner-less) Backend.
+	owner := metav1.GetControllerOf(&backend)
+	if owner == nil || owner.UID != mcpRoute.UID {
+		return
+	}
+	c.logger.Info("Deleting legacy per-MCPRoute mcp-proxy Backend", "namespace", mcpRoute.Namespace, "name", oldName)
+	if err := c.client.Delete(ctx, &backend); err != nil && !apierrors.IsNotFound(err) {
+		c.logger.Error(err, "failed to delete legacy mcp-proxy Backend", "name", oldName)
+	}
 }
 
 func mcpBackendRefFilterName(mcpRoute *aigv1b1.MCPRoute, backendName gwapiv1.ObjectName) string {
@@ -579,30 +667,33 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 	egFilterName := mcpBackendRefFilterName(mcpRoute, ref.Name)
 
 	// Determine credential handling from the backend's security policy.
-	// - inline API keys: use RequestHeaderModifier (no security benefit from a Secret since
-	//   the plaintext is already in the MCPRoute CRD manifest).
-	// - secretRef API keys: use credentialInjection via a managed Secret to keep the
-	//   plaintext confined to Secret resources only.
+	// - inline API keys with injectionPolicy Always (default): use RequestHeaderModifier (no security
+	//   benefit from a Secret since the plaintext is already in the MCPRoute CRD manifest).
+	// - secretRef API keys, and inline keys with injectionPolicy IfNotPresent: use credentialInjection
+	//   via a managed Secret. RequestHeaderModifier Set always replaces, so IfNotPresent needs
+	//   HTTPCredentialInjectionFilter.overwrite=false to inject only when the header is absent.
 	// - query param API keys: embed in the URL rewrite path (There is no route filter support for query params).
 	var credentialSecretName string
 	var credentialHeader *string
+	credentialOverwrite := true
 	var inlineHeaderFilter *gwapiv1.HTTPRouteFilter
 	fullPathPtr := ptr.Deref(ref.Path, defaultMCPPath)
 
 	if ref.SecurityPolicy != nil && ref.SecurityPolicy.APIKey != nil {
 		apiKey := ref.SecurityPolicy.APIKey
+		overwrite := ptr.Deref(apiKey.InjectionPolicy, aigv1b1.MCPBackendAPIKeyInjectionAlways) != aigv1b1.MCPBackendAPIKeyInjectionIfNotPresent
 
 		switch {
 		case apiKey.QueryParam != nil:
 			// Query parameter injection cannot use Envoy Gateway's credentialInjection filter;
-			// embed directly in the URL rewrite path.
+			// embed directly in the URL rewrite path. injectionPolicy does not apply here.
 			// TODO: evaluate alternatives to avoid embedding the secret in the HTTPRoute manifest.
 			apiKeyLiteral, err := c.readAPIKey(ctx, mcpRoute.Namespace, apiKey)
 			if err != nil {
 				return gwapiv1.HTTPRouteRule{}, fmt.Errorf("failed to read API key for backend %s: %w", ref.Name, err)
 			}
 			fullPathPtr = fmt.Sprintf("%s?%s=%s", fullPathPtr, *apiKey.QueryParam, apiKeyLiteral)
-		case apiKey.Inline != nil:
+		case apiKey.Inline != nil && overwrite:
 			// Inline API key: inject via RequestHeaderModifier directly. The value is already
 			// visible in the MCPRoute manifest, so a separate Secret adds no security benefit.
 			header := ptr.Deref(apiKey.Header, "Authorization")
@@ -618,20 +709,22 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 					},
 				},
 			}
-		case apiKey.SecretRef != nil:
-			// SecretRef API key: create a managed credential Secret and use the
-			// HTTPRouteFilter's credentialInjection to keep plaintext out of non-Secret resources.
+		case apiKey.SecretRef != nil || apiKey.Inline != nil:
+			// Header injection that must honor injectionPolicy: create a managed credential Secret
+			// and use HTTPRouteFilter credentialInjection. Inline IfNotPresent shares this
+			// path because RequestHeaderModifier Set always replaces the header.
 			credSecretName := mcpCredentialSecretName(mcpRoute, ref.Name)
 			if err := c.ensureCredentialSecret(ctx, credSecretName, mcpRoute, apiKey); err != nil {
 				return gwapiv1.HTTPRouteRule{}, fmt.Errorf("failed to ensure credential secret for backend %s: %w", ref.Name, err)
 			}
 			credentialSecretName = credSecretName
 			credentialHeader = apiKey.Header
+			credentialOverwrite = overwrite
 		}
 	}
 
 	// Ensure the HTTPRouteFilter for this backend with URL rewrite and optional credential injection.
-	if err := c.ensureMCPBackendRefHTTPFilter(ctx, egFilterName, mcpRoute, credentialSecretName, credentialHeader); err != nil {
+	if err := c.ensureMCPBackendRefHTTPFilter(ctx, egFilterName, mcpRoute, credentialSecretName, credentialHeader, credentialOverwrite); err != nil {
 		return gwapiv1.HTTPRouteRule{}, fmt.Errorf("failed to ensure MCP backend HTTP filter: %w", err)
 	}
 
@@ -693,10 +786,12 @@ func mcpRouteHeaderValue(mcpRoute *aigv1b1.MCPRoute) string {
 
 // ensureMCPBackendRefHTTPFilter ensures that an HTTPRouteFilter exists for the given backend reference in the MCPRoute.
 // When credentialSecretName is non-empty, the filter is configured with credential injection referencing
-// the given secret (which must store the credential under the InjectedCredentialKey key). When empty, only URL
-// hostname rewrite is configured.
+// the given secret (which must store the credential under the InjectedCredentialKey key). overwrite is
+// forwarded to HTTPCredentialInjectionFilter so the API key is only injected when the header is
+// missing if overwrite is false (injectionPolicy IfNotPresent). When credentialSecretName is empty,
+// only URL hostname rewrite is configured.
 func (c *MCPRouteController) ensureMCPBackendRefHTTPFilter(ctx context.Context, filterName string, mcpRoute *aigv1b1.MCPRoute,
-	credentialSecretName string, credentialHeader *string,
+	credentialSecretName string, credentialHeader *string, overwrite bool,
 ) error {
 	filter := &egv1a1.HTTPRouteFilter{
 		ObjectMeta: metav1.ObjectMeta{
@@ -716,7 +811,7 @@ func (c *MCPRouteController) ensureMCPBackendRefHTTPFilter(ctx context.Context, 
 
 	if credentialSecretName != "" {
 		filter.Spec.CredentialInjection = &egv1a1.HTTPCredentialInjectionFilter{
-			Overwrite: ptr.To(true),
+			Overwrite: ptr.To(overwrite),
 			Header:    credentialHeader,
 			Credential: egv1a1.InjectedCredential{
 				ValueRef: gwapiv1.SecretObjectReference{
@@ -833,4 +928,62 @@ func (c *MCPRouteController) readAPIKey(ctx context.Context, namespace string, a
 		}
 	}
 	return key, nil
+}
+
+// validatePerBackendPrefixMode checks that prefixMode=Never is used correctly, whether it is
+// set on a specific backend or inherited from the route-level default: every backend whose
+// *effective* PrefixMode is Never must declare toolSelector.include, and the declared tool
+// names must be unique across all Never-mode backends on the route. Prompt names are validated
+// the same way, but only for backends that opt in by declaring promptSelector.include — a
+// Never-mode backend that leaves promptSelector unset simply keeps its prompts prefixed (see
+// mcpproxy.mergePromptsList), so no declaration is required for backends without prompts.
+//
+// The effective-mode resolution here (per-backend override falling back to the route-level
+// default, itself defaulting to Always) must stay in sync with effectivePrefixMode in
+// internal/mcpproxy/config.go, which performs the same resolution at request time.
+//
+// The exact-list requirement (as opposed to allowing an unfiltered or regex toolSelector/
+// promptSelector for Never mode) is intentional: it is what lets uniqueness of bare names be
+// proven here, at admission time, before the route is ever accepted, rather than discovered as
+// a runtime ambiguity between live backend catalogs that can change independently of this
+// resource. Always-mode backends don't need this restriction because their prefixed names
+// ("<backendName>__<tool>") can't collide with each other as long as backend names are unique,
+// which is already enforced elsewhere.
+func validatePerBackendPrefixMode(mcpRoute *aigv1b1.MCPRoute) error {
+	routeMode := aigv1b1.MCPRoutePrefixModeAlways
+	if mcpRoute.Spec.PrefixMode != nil {
+		routeMode = *mcpRoute.Spec.PrefixMode
+	}
+
+	seenTools := make(map[string]string)   // tool name → first backend name that claimed it
+	seenPrompts := make(map[string]string) // prompt name → first backend name that claimed it
+	for _, ref := range mcpRoute.Spec.BackendRefs {
+		effectiveMode := routeMode
+		if ref.PrefixMode != nil {
+			effectiveMode = *ref.PrefixMode
+		}
+		if effectiveMode != aigv1b1.MCPRoutePrefixModeNever {
+			continue
+		}
+		backendName := string(ref.Name)
+		if ref.ToolSelector == nil || len(ref.ToolSelector.Include) == 0 {
+			return fmt.Errorf("prefixMode Never requires backend %q to explicitly enumerate its tools via toolSelector.include so names can be validated for uniqueness", backendName)
+		}
+		for _, tool := range ref.ToolSelector.Include {
+			if first, collision := seenTools[tool]; collision {
+				return fmt.Errorf("prefixMode Never requires tool names to be unique across backends, but %q is declared by both %q and %q", tool, first, backendName)
+			}
+			seenTools[tool] = backendName
+		}
+		if ref.PromptSelector == nil {
+			continue // Opt-in: this backend's prompts stay prefixed under Never mode.
+		}
+		for _, prompt := range ref.PromptSelector.Include {
+			if first, collision := seenPrompts[prompt]; collision {
+				return fmt.Errorf("prefixMode Never requires prompt names to be unique across backends, but %q is declared by both %q and %q", prompt, first, backendName)
+			}
+			seenPrompts[prompt] = backendName
+		}
+	}
+	return nil
 }

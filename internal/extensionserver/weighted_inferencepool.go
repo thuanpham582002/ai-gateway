@@ -79,7 +79,10 @@ func (s *Server) maybeCreateWeightedInferencePoolClusters(
 						continue
 					}
 
-					cluster := s.createOriginalDstClusterForPool(wp.Pool, clusterName)
+					cluster, err := s.createOriginalDstClusterForPool(wp.Pool, clusterName)
+					if err != nil {
+						return nil, err
+					}
 
 					// Set backend name metadata for the upstream ext_proc filter.
 					// This is required for the AI Gateway ext_proc to identify the backend.
@@ -156,6 +159,14 @@ func (s *Server) getWeightedPoolsForRoute(route *routev3.Route) (*weightedPoolsR
 			}
 			return nil, fmt.Errorf("failed to get InferencePool %s/%s: %w", namespace, backendRef.Name, err)
 		}
+		if pool.Spec.EndpointPickerRef == nil {
+			// spec.endpointPickerRef is optional as of Gateway API Inference Extension v1.5.0.
+			// Routing traffic to a pool without an endpoint picker is not supported yet, so the
+			// pool gets no weighted ORIGINAL_DST cluster or EPP wiring.
+			s.log.Info("InferencePool has no endpoint picker, skipping it for weighted routing",
+				"namespace", namespace, "name", backendRef.Name)
+			continue
+		}
 
 		weight := uint32(1)
 		if backendRef.Weight != nil && *backendRef.Weight > 0 {
@@ -214,7 +225,7 @@ func (s *Server) getAIGatewayRouteFromRouteName(routeName string) (*aigv1b1.AIGa
 // Each weighted cluster uses a UNIQUE header for endpoint selection. This allows
 // multiple EPP filters to run at listener level, each setting their own header,
 // and the correct endpoint is used based on which cluster was selected.
-func (s *Server) createOriginalDstClusterForPool(pool *gwaiev1.InferencePool, clusterName string) *clusterv3.Cluster {
+func (s *Server) createOriginalDstClusterForPool(pool *gwaiev1.InferencePool, clusterName string) (*clusterv3.Cluster, error) {
 	// Use a pool-specific header for endpoint selection
 	headerName := endpointPickerHeaderForPool(pool)
 
@@ -233,13 +244,20 @@ func (s *Server) createOriginalDstClusterForPool(pool *gwaiev1.InferencePool, cl
 		EdsClusterConfig:    nil,
 	}
 
+	// Match the upstream HTTP protocol to the pool's spec.appProtocol, as for single-pool clusters.
+	protocolOptions, err := httpProtocolOptionsForInferencePoolBackend(pool)
+	if err != nil {
+		return nil, err
+	}
+	cluster.TypedExtensionProtocolOptions = protocolOptions
+
 	// Add InferencePool metadata to the cluster
 	buildEPPMetadataForCluster(cluster, pool)
 
 	s.log.Info("created ORIGINAL_DST cluster with pool-specific header",
 		"cluster", clusterName, "pool", pool.Name, "header", headerName)
 
-	return cluster
+	return cluster, nil
 }
 
 // modifyRouteToWeightedClusters modifies the route action to use weighted_clusters.

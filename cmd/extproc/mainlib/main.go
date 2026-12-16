@@ -42,11 +42,21 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/version"
 )
 
+// defaultInsecureMCPSessionEncryptionSeed is the well-known, publicly documented default value
+// for --mcpSessionEncryptionSeed (also the default shipped by the Helm chart's
+// controller.mcp.sessionEncryption.seed value). Anyone who knows this default can derive the
+// AES-GCM key used to encrypt/decrypt MCP session IDs (see internal/mcpproxy/crypto.go), and so
+// can decrypt observed session IDs or mint arbitrary ones. It MUST be overridden with a secret,
+// randomly-generated value in any deployment that is reachable by untrusted or multi-tenant
+// clients.
+const defaultInsecureMCPSessionEncryptionSeed = "default-insecure-seed"
+
 // extProcFlags is the struct that holds the flags passed to the external processor.
 type extProcFlags struct {
-	configPath                             string        // path to the configuration file.
+	configBundlePath                       string        // path to the sharded configuration bundle directory.
 	extProcAddr                            string        // gRPC address for the external processor.
 	logLevel                               slog.Level    // log level for the external processor.
+	logFormat                              string        // log output format for the external processor, "text" or "json".
 	enableRedaction                        bool          // enable redaction of sensitive information in debug logs.
 	adminPort                              int           // HTTP port for the admin server (metrics and health).
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
@@ -106,6 +116,16 @@ type extProcFlags struct {
 	kafkaRESTURL string
 }
 
+// newLogHandler returns the slog handler for the requested output format. Anything other than
+// json gets the text handler, which is what the external processor has always emitted.
+func newLogHandler(w io.Writer, level slog.Level, format string) slog.Handler {
+	opts := &slog.HandlerOptions{Level: level}
+	if format == internalapi.LogFormatJSON {
+		return slog.NewJSONHandler(w, opts)
+	}
+	return slog.NewTextHandler(w, opts)
+}
+
 func setOptionalString(dst **string) func(string) error {
 	return func(value string) error {
 		*dst = &value
@@ -121,11 +141,10 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		fs    = flag.NewFlagSet("AI Gateway External Processor", flag.ContinueOnError)
 	)
 
-	fs.StringVar(&flags.configPath,
-		"configPath",
+	fs.StringVar(&flags.configBundlePath,
+		"configBundlePath",
 		"",
-		"path to the configuration file. The file must be in YAML format specified in filterapi.Config type. "+
-			"The configuration file is watched for changes.",
+		"path to the sharded configuration bundle directory (index.yaml + parts).",
 	)
 	fs.StringVar(&flags.extProcAddr,
 		"extProcAddr",
@@ -136,6 +155,11 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		"logLevel",
 		"info",
 		"log level for the external processor. One of 'debug', 'info', 'warn', or 'error'.",
+	)
+	fs.StringVar(&flags.logFormat,
+		"logFormat",
+		internalapi.LogFormatText,
+		"log output format for the external processor. One of 'text' or 'json'.",
 	)
 	fs.BoolVar(&flags.enableRedaction, "enableRedaction", false,
 		"Enable redaction of sensitive information in debug logs.")
@@ -164,7 +188,7 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	fs.StringVar(&flags.endpointPrefixes,
 		"endpointPrefixes",
 		"",
-		"Comma-separated key-value pairs for endpoint prefixes. Format: openai:/,cohere:/cohere,anthropic:/anthropic.",
+		"Comma-separated key-value pairs for endpoint prefixes. Format: openai:/,cohere:/cohere,anthropic:/anthropic,typesafe:/typesafe.",
 	)
 	fs.IntVar(&flags.maxRecvMsgSize,
 		"maxRecvMsgSize",
@@ -172,7 +196,7 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		"Maximum message size in bytes that the gRPC server can receive. Default is unlimited since the flow control should be handled by Envoy.",
 	)
 	fs.StringVar(&flags.mcpAddr, "mcpAddr", "", "the address (TCP or UDS) for the MCP proxy server, such as :1063 or unix:///tmp/ext_proc.sock. Optional.")
-	fs.StringVar(&flags.mcpSessionEncryptionSeed, "mcpSessionEncryptionSeed", "default-insecure-seed",
+	fs.StringVar(&flags.mcpSessionEncryptionSeed, "mcpSessionEncryptionSeed", defaultInsecureMCPSessionEncryptionSeed,
 		"Seed used to derive the MCP session encryption key. This should be changed and set to a secure value.")
 	fs.IntVar(&flags.mcpSessionEncryptionIterations, "mcpSessionEncryptionIterations", 100_000,
 		"Number of iterations to use for PBKDF2 key derivation for MCP session encryption.")
@@ -342,11 +366,14 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		flags.kafkaRESTURL = os.Getenv("KAFKA_REST_URL")
 	}
 
-	if flags.configPath == "" {
-		errs = append(errs, fmt.Errorf("configPath must be provided"))
+	if flags.configBundlePath == "" {
+		errs = append(errs, fmt.Errorf("configBundlePath must be provided"))
 	}
 	if err := flags.logLevel.UnmarshalText([]byte(*logLevelPtr)); err != nil {
 		errs = append(errs, fmt.Errorf("failed to unmarshal log level: %w", err))
+	}
+	if err := internalapi.ValidateLogFormat(flags.logFormat); err != nil {
+		errs = append(errs, err)
 	}
 	if flags.requestHeaderAttributes != nil && *flags.requestHeaderAttributes != "" {
 		if _, err := internalapi.ParseRequestHeaderAttributeMapping(*flags.requestHeaderAttributes); err != nil {
@@ -427,12 +454,12 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		return fmt.Errorf("failed to parse and validate extProcFlags: %w", err)
 	}
 
-	l := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: flags.logLevel}))
+	l := slog.New(newLogHandler(stderr, flags.logLevel, flags.logFormat))
 
 	l.Info("starting external processor",
 		slog.String("version", version.Parse()),
 		slog.String("address", flags.extProcAddr),
-		slog.String("configPath", flags.configPath),
+		slog.String("configBundlePath", flags.configBundlePath),
 	)
 
 	network, address := listenAddress(flags.extProcAddr)
@@ -514,9 +541,12 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	transcriptionMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationTranscription)
 	translationMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationTranslation)
 	rerankMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationRerank)
+	systemOneMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationSystemOne)
+	tokenizeMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationTokenize)
+	responsesInputTokensMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationResponsesInputTokens)
+	countTokensMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationCountTokens)
 	chatBatchMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationChatBatch)
 	scoreMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationScore)
-	tokenizeMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationTokenize)
 	detokenizeMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationDetokenize)
 	poolingMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationPooling)
 	mcpMetrics := metrics.NewMCP(meter, metricsRequestHeaderAttributes)
@@ -622,6 +652,8 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		responsesMetricsFactory, eventFactory, "responses", tracing.ResponsesTracer(), endpointspec.ResponsesEndpointSpec{}, compatibleAuthorizer))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/responses/compact"), extproc.NewFactoryWithCompatibleAuth(
 		responsesMetricsFactory, eventFactory, "responses_compact", tracing.ResponsesTracer(), endpointspec.ResponsesCompactEndpointSpec{}, compatibleAuthorizer))
+	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/responses/input_tokens"), extproc.NewFactoryWithCompatibleAuth(
+		responsesInputTokensMetricsFactory, eventFactory, "responses_input_tokens", tracing.ResponsesInputTokensTracer(), endpointspec.ResponsesInputTokensEndpointSpec{}, compatibleAuthorizer))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/audio/speech"), extproc.NewFactory(
 		speechMetricsFactory, eventFactory, "speech", tracing.SpeechTracer(), endpointspec.SpeechEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/audio/transcriptions"), extproc.NewFactory(
@@ -634,7 +666,10 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		rerankMetricsFactory, eventFactory, "rerank", tracing.RerankTracer(), endpointspec.RerankEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.Cohere, "/v2/rerank"), extproc.NewFactory(
 		rerankMetricsFactory, eventFactory, "rerank", tracing.RerankTracer(), endpointspec.RerankEndpointSpec{}))
+	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.TypeSafe, "/v1/systemone"), extproc.NewFactory(
+		systemOneMetricsFactory, eventFactory, "systemone", tracing.SystemOneTracer(), endpointspec.SystemOneEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/models"), extproc.NewModelsProcessor)
+	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.Anthropic, "/v1/models"), extproc.NewAnthropicModelsProcessor)
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.Anthropic, "/v1/messages"), extproc.NewFactoryWithCompatibleAuth(
 		messagesMetricsFactory, eventFactory, "messages", tracing.MessageTracer(), endpointspec.MessagesEndpointSpec{}, compatibleAuthorizer))
 	if anthropicRoot := path.Join(flags.rootPrefix, "/v1/messages"); anthropicRoot != path.Join(flags.rootPrefix, endpointPrefixes.Anthropic, "/v1/messages") {
@@ -643,26 +678,36 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		server.Register(anthropicRoot, extproc.NewFactoryWithCompatibleAuth(
 			messagesMetricsFactory, eventFactory, "messages", tracing.MessageTracer(), endpointspec.MessagesEndpointSpec{}, compatibleAuthorizer))
 	}
+	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.Anthropic, "/v1/messages/count_tokens"), extproc.NewFactoryWithCompatibleAuth(
+		countTokensMetricsFactory, eventFactory, "count_tokens", tracing.CountTokensTracer(), endpointspec.MessagesCountTokensEndpointSpec{}, compatibleAuthorizer))
+	// Use /tokenize to be consistent with vLLM: https://github.com/vllm-project/vllm/blob/344b50d5258d7cf3f136416e1dbcd9b5ee99bb00/vllm/entrypoints/serve/tokenize/api_router.py#L37
+	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/tokenize"), extproc.NewFactory(
+		tokenizeMetricsFactory, eventFactory, "tokenize", tracing.TokenizeTracer(), endpointspec.TokenizeEndpointSpec{}))
 	// vLLM-native JSON operations forwarded unchanged apart from the model
 	// override. Unregistered paths keep the "unsupported path" 404.
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/chat/completions/batch"), extproc.NewFactoryWithCompatibleAuth(
 		chatBatchMetricsFactory, eventFactory, "chat_batch", passthroughTracer, endpointspec.ChatCompletionsBatchEndpointSpec{}, compatibleAuthorizer))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/score"), extproc.NewFactory(
 		scoreMetricsFactory, eventFactory, "score", passthroughTracer, endpointspec.PassthroughEndpointSpec{}))
-	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/tokenize"), extproc.NewFactory(
-		tokenizeMetricsFactory, eventFactory, "tokenize", passthroughTracer, endpointspec.PassthroughEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/detokenize"), extproc.NewFactory(
 		detokenizeMetricsFactory, eventFactory, "detokenize", passthroughTracer, endpointspec.PassthroughEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/pooling"), extproc.NewFactory(
 		poolingMetricsFactory, eventFactory, "pooling", passthroughTracer, endpointspec.PassthroughEndpointSpec{}))
 
 	// Create and register gRPC server with ExternalProcessorServer (the service Envoy calls).
-	if err = filterapi.StartConfigWatcher(ctx, flags.configPath, server, l, time.Second*5); err != nil {
+	if err = filterapi.StartConfigBundleWatcher(ctx, flags.configBundlePath, server, l, time.Second*5); err != nil {
 		return fmt.Errorf("failed to start config watcher: %w", err)
 	}
 
 	var mcpServer *http.Server
 	if mcpLis != nil {
+		if flags.mcpSessionEncryptionSeed == defaultInsecureMCPSessionEncryptionSeed {
+			l.Warn("MCP session encryption seed is set to the well-known default value; " +
+				"this allows anyone who knows this public default to decrypt and forge MCP session IDs " +
+				"(including the anti-hijacking subject embedded in them). Set --mcpSessionEncryptionSeed " +
+				"(or the Helm value controller.mcp.sessionEncryption.seed) to a secret, randomly-generated " +
+				"value before exposing this gateway to untrusted or multi-tenant clients.")
+		}
 		mcpSessionCrypto := mcpproxy.NewPBKDF2AesGcmSessionCrypto(flags.mcpSessionEncryptionSeed, flags.mcpSessionEncryptionIterations)
 		if flags.mcpFallbackSessionEncryptionSeed != "" {
 			mcpSessionCrypto = &mcpproxy.FallbackEnabledSessionCrypto{
@@ -681,7 +726,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		if err != nil {
 			return fmt.Errorf("failed to create MCP proxy: %w", err)
 		}
-		if err = filterapi.StartConfigWatcher(ctx, flags.configPath, mcpProxyConfig, l, time.Second*5); err != nil {
+		if err = filterapi.StartConfigBundleWatcher(ctx, flags.configBundlePath, mcpProxyConfig, l, time.Second*5); err != nil {
 			return fmt.Errorf("failed to start config watcher: %w", err)
 		}
 
