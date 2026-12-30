@@ -245,11 +245,10 @@ func (s *Server) createOriginalDstClusterForPool(pool *gwaiev1.InferencePool, cl
 	}
 
 	// Match the upstream HTTP protocol to the pool's spec.appProtocol, as for single-pool clusters.
-	protocolOptions, err := httpProtocolOptionsForInferencePoolBackend(pool)
-	if err != nil {
+	// This cluster is built from scratch, so there are no Envoy Gateway options to preserve.
+	if err := mergeHTTPProtocolOptionsForInferencePoolBackend(cluster, pool); err != nil {
 		return nil, err
 	}
-	cluster.TypedExtensionProtocolOptions = protocolOptions
 
 	// Add InferencePool metadata to the cluster
 	buildEPPMetadataForCluster(cluster, pool)
